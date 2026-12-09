@@ -52,14 +52,6 @@
                         <span> {{ __('common.devices') }} </span>
                     </a>
                 </li>
-                @if (config('cortendesk.self_service.enabled') && auth()->user()->consoleAllows('device', 'rw'))
-                    <li class="rd-nav-item {{ request()->routeIs('remote-access') ? 'rd-current' : '' }}">
-                        <a href="{{ route('remote-access') }}" class="rd-nav-link {{ request()->routeIs('remote-access') ? 'active' : '' }}">
-                            <i class="ri-home-wifi-line"></i>
-                            <span> Remote access </span>
-                        </a>
-                    </li>
-                @endif
             @endif
 
             @if ($canAddressBooks)

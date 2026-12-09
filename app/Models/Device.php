@@ -5,6 +5,7 @@ namespace App\Models;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\SoftDeletes;
 
 class Device extends Model
@@ -145,7 +146,7 @@ class Device extends Model
 
     /**
      * Normalised form of a self-service owner email: trimmed and lowercased,
-     * null when blank. The column is matched exactly against the verified
+     * null when blank. Owners are matched exactly against the verified
      * Cloudflare Access email, which is lowercased the same way.
      */
     public static function normalizeRemoteEmail(?string $email): ?string
@@ -155,15 +156,40 @@ class Device extends Model
         return $email === '' ? null : $email;
     }
 
+    /** People who may reach this device from /my (self-service remote). */
+    public function remoteOwners(): HasMany
+    {
+        return $this->hasMany(DeviceRemoteOwner::class)->orderBy('email');
+    }
+
+    /** @return list<string> */
+    public function remoteOwnerEmails(): array
+    {
+        return $this->remoteOwners->pluck('email')->all();
+    }
+
+    public function isRemoteOwner(?string $email): bool
+    {
+        $email = self::normalizeRemoteEmail($email);
+
+        return $email !== null && $this->remoteOwners()->where('email', $email)->exists();
+    }
+
+    /** Self-service is on for this device: the flag and at least one owner. */
+    public function remoteAccessOn(): bool
+    {
+        return $this->remote_enabled && $this->remoteOwners->isNotEmpty();
+    }
+
     /**
      * Devices a self-service user may reach from /my: approved, not in the
-     * recycle bin, remote enabled, and assigned to exactly this email.
+     * recycle bin, remote enabled, and this email among the owners.
      */
     public function scopeSelfServiceFor(Builder $query, string $email): Builder
     {
         return $query->approved()
             ->where('remote_enabled', true)
-            ->where('remote_owner_email', self::normalizeRemoteEmail($email));
+            ->whereHas('remoteOwners', fn ($q) => $q->where('email', self::normalizeRemoteEmail($email)));
     }
 
     /** Approved (visible) devices only. */

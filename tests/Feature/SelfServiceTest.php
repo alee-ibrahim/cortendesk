@@ -1,11 +1,12 @@
 <?php
 
+use App\Livewire\DeviceList;
 use App\Livewire\DeviceRemoteAccess;
-use App\Livewire\RemoteAccessOwners;
 use App\Models\AddressBook;
 use App\Models\AuditConnection;
 use App\Models\ConsoleAudit;
 use App\Models\Device;
+use App\Models\DeviceRemoteOwner;
 use App\Models\SelfServiceSession;
 use App\Models\User;
 use App\Services\CloudflareAccess;
@@ -99,6 +100,18 @@ function ssPing(string $session, ?string $jwt = null)
     return test()->withHeaders(ssHeaders($jwt))->postJson('/my/ping', ['session' => $session]);
 }
 
+/** Give a device these owners (and nothing else) and turn remote access on. */
+function ssOwn(Device $device, string ...$emails): Device
+{
+    $device->remoteOwners()->delete();
+    foreach ($emails as $email) {
+        DeviceRemoteOwner::create(['device_id' => $device->id, 'email' => $email]);
+    }
+    $device->forceFill(['remote_enabled' => true])->save();
+
+    return $device->fresh();
+}
+
 function ssDenied(): array
 {
     return ConsoleAudit::where('action', 'self_service.denied')->pluck('summary')->all();
@@ -117,7 +130,7 @@ beforeEach(function () {
     ssFakeCerts();
     $this->admin = User::factory()->admin()->create();
     $this->device = Device::create(['rustdesk_id' => SS_PEER, 'uuid' => 'u-1', 'hostname' => 'office-pc']);
-    $this->device->forceFill(['remote_owner_email' => SS_EMAIL, 'remote_enabled' => true])->save();
+    ssOwn($this->device, SS_EMAIL);
     $book = AddressBook::create(['name' => 'Fleet', 'owner_user_id' => $this->admin->id, 'is_personal' => false]);
     $book->entries()->create(['rustdesk_id' => SS_PEER, 'alias' => 'Office', 'password_enc' => Crypt::encryptString(SS_PASSWORD)]);
 });
@@ -237,7 +250,7 @@ it('connects straight to the only device, with no cookie', function () {
 
 it('lists several devices with their status', function () {
     $second = Device::create(['rustdesk_id' => '555666777', 'uuid' => 'u-2', 'hostname' => 'laptop']);
-    $second->forceFill(['remote_owner_email' => SS_EMAIL, 'remote_enabled' => true, 'last_online_at' => now()])->save();
+    ssOwn($second, SS_EMAIL)->forceFill(['last_online_at' => now()])->save();
 
     $this->withHeaders(ssHeaders())->get('/my')->assertOk()
         ->assertSee('office-pc')->assertSee('laptop')->assertSee('Online')->assertSee('Offline')
@@ -276,7 +289,7 @@ it('refuses a device with remote access off, pending or deleted', function () {
 
 it('refuses a device with no escrowed password', function () {
     $other = Device::create(['rustdesk_id' => '555666777', 'uuid' => 'u-2', 'hostname' => 'laptop']);
-    $other->forceFill(['remote_owner_email' => SS_EMAIL, 'remote_enabled' => true])->save();
+    ssOwn($other, SS_EMAIL);
 
     ssStart(device: '555666777')->assertStatus(409);
     expect(implode("\n", ssDenied()))->toContain('no_escrowed_password');
@@ -358,7 +371,7 @@ it('re-checks everything on each ping and cuts the live connection', function ()
 
 it('ends a session when the owner changes', function () {
     $session = ssStart()->json('session');
-    $this->device->forceFill(['remote_owner_email' => 'new@example.org'])->save();
+    ssOwn($this->device, 'new@example.org');
 
     ssPing($session)->assertStatus(410);
     expect(SelfServiceSession::sole()->end_reason)->toBe('not_owner');
@@ -404,20 +417,117 @@ it('ends the session when the page closes', function () {
     expect(SelfServiceSession::sole()->end_reason)->toBe('closed');
 });
 
+it('keeps one session per device: another owner sees it in use', function () {
+    ssOwn($this->device, SS_EMAIL, 'second@example.org');
+    $second = ssJwt(['email' => 'second@example.org']);
+    $first = ssStart()->assertOk()->json('session');
+
+    ssStart($second)->assertStatus(409)->assertJsonPath('reason', 'in_use')
+        ->assertJsonPath('error', 'This PC is in use by '.SS_EMAIL.'. Try again when they disconnect.');
+    $this->withHeaders(ssHeaders($second))->get('/my')->assertOk()->assertSee('In use by '.SS_EMAIL)
+        ->assertDontSee('/my/start');
+    $this->withHeaders(ssHeaders($second))->get('/my?d='.SS_PEER)->assertStatus(409)->assertSee('in use by '.SS_EMAIL);
+    expect(implode("\n", ssDenied()))->toContain('in_use')
+        ->and(SelfServiceSession::count())->toBe(1);
+
+    // The same person reconnecting replaces their own session.
+    ssStart()->assertOk();
+    expect(SelfServiceSession::whereNull('ended_at')->count())->toBe(1);
+
+    // Once they leave, the other owner gets in.
+    SelfServiceSession::whereNull('ended_at')->get()->each(fn ($s) => SelfService::end($s, 'closed'));
+    ssStart($second)->assertOk();
+    ssPing($first)->assertStatus(410);
+});
+
+it('shows an in-use PC in the list without a link', function () {
+    $laptop = ssOwn(Device::create(['rustdesk_id' => '555666777', 'uuid' => 'u-2', 'hostname' => 'laptop']), 'second@example.org', SS_EMAIL);
+    ssOwn($this->device, SS_EMAIL, 'second@example.org');
+    ssStart(ssJwt(['email' => 'second@example.org']))->assertOk();
+
+    $this->withHeaders(ssHeaders())->get('/my')->assertOk()
+        ->assertSee('In use by second@example.org')
+        ->assertDontSee('/my?d='.SS_PEER, false)
+        ->assertSee('/my?d='.$laptop->rustdesk_id, false);
+});
+
+it('lets a stale session of another owner go once it stops pinging', function () {
+    ssOwn($this->device, SS_EMAIL, 'second@example.org');
+    $first = ssStart()->assertOk()->json('session');
+    $this->travel(SelfServiceSession::LIVE_SECONDS + 1)->seconds();
+
+    ssStart(ssJwt(['email' => 'second@example.org']))->assertOk();
+    // The stale page cannot come back alongside the new session.
+    ssPing($first)->assertStatus(410);
+    expect(SelfServiceSession::whereNull('ended_at')->pluck('email')->all())->toBe(['second@example.org']);
+});
+
 // --- console --------------------------------------------------------------
 
-it('lets IT set the owner on the device page, audited, ending lost sessions', function () {
-    ssStart()->assertOk();
+it('sets several owners on the device page, audited per owner', function () {
+    $this->device->forceFill(['remote_enabled' => false])->save();
 
     Livewire::actingAs($this->admin)->test(DeviceRemoteAccess::class, ['deviceId' => $this->device->id])
-        ->set('ownerEmail', ' Someone@Example.org ')
+        ->assertSet('remoteOwners', [SS_EMAIL])
+        ->set('remoteNewOwner', ' Someone@Example.org ')
+        ->call('addRemoteOwner')
+        ->assertSet('remoteOwners', ['someone@example.org', SS_EMAIL])
+        ->assertSet('remoteNewOwner', '')
+        ->set('remoteNewOwner', 'third@example.org') // typed, not added: Save adds it
         ->set('remoteEnabled', true)
-        ->call('save')
-        ->assertHasNoErrors();
+        ->call('saveRemoteAccess')
+        ->assertHasNoErrors()
+        ->assertSet('remoteResult', 'Saved.');
 
-    expect($this->device->fresh()->remote_owner_email)->toBe('someone@example.org')
-        ->and(ConsoleAudit::where('action', 'device.remote-access')->count())->toBe(1)
-        ->and(SelfServiceSession::sole()->end_reason)->toBe('console_change');
+    expect($this->device->fresh()->remoteOwnerEmails())->toBe(['someone@example.org', SS_EMAIL, 'third@example.org'])
+        ->and($this->device->fresh()->remote_enabled)->toBeTrue()
+        ->and(ConsoleAudit::where('action', 'device.remote-owner.add')->count())->toBe(2)
+        ->and(ConsoleAudit::where('action', 'device.remote-access')->count())->toBe(1);
+});
+
+it('refuses a bad email and saves nothing', function () {
+    Livewire::actingAs($this->admin)->test(DeviceRemoteAccess::class, ['deviceId' => $this->device->id])
+        ->set('remoteNewOwner', 'not an email')
+        ->call('saveRemoteAccess')
+        ->assertHasErrors('remoteNewOwner');
+
+    expect($this->device->fresh()->remoteOwnerEmails())->toBe([SS_EMAIL])
+        ->and(ConsoleAudit::count())->toBe(0);
+});
+
+it('drops tampered owner entries and needs an owner for access', function () {
+    Livewire::actingAs($this->admin)->test(DeviceRemoteAccess::class, ['deviceId' => $this->device->id])
+        ->set('remoteOwners', ['<script>', 'a@', ''])
+        ->set('remoteEnabled', true)
+        ->call('saveRemoteAccess');
+
+    $device = $this->device->fresh();
+    expect($device->remoteOwnerEmails())->toBe([])
+        ->and($device->remote_enabled)->toBeFalse()
+        ->and(ConsoleAudit::where('action', 'device.remote-owner.remove')->count())->toBe(1);
+});
+
+it('ends only the removed owner\'s session', function () {
+    ssOwn($this->device, SS_EMAIL, 'second@example.org');
+    ssStart()->assertOk();
+    $mine = SelfServiceSession::sole();
+
+    // Removing someone else leaves the connected owner alone.
+    Livewire::actingAs($this->admin)->test(DeviceRemoteAccess::class, ['deviceId' => $this->device->id])
+        ->call('removeRemoteOwner', 'second@example.org')
+        ->call('saveRemoteAccess');
+    expect($mine->fresh()->ended_at)->toBeNull();
+
+    $conn = AuditConnection::create(['action' => 'new', 'conn_id' => 7, 'rustdesk_id' => SS_PEER, 'from_peer' => 'web-self-'.$mine->id]);
+    Livewire::actingAs($this->admin)->test(DeviceRemoteAccess::class, ['deviceId' => $this->device->id])
+        ->call('removeRemoteOwner', SS_EMAIL)
+        ->call('addRemoteOwner', 'new@example.org')
+        ->call('saveRemoteAccess');
+
+    expect($mine->fresh()->end_reason)->toBe('console_change')
+        ->and($conn->fresh()->disconnect_requested_at)->not->toBeNull()
+        ->and(ConsoleAudit::where('action', 'device.remote-owner.remove')->pluck('summary')->implode("\n"))
+        ->toContain('second@example.org')->toContain(SS_EMAIL);
 });
 
 it('needs device write access to change remote access', function () {
@@ -427,27 +537,85 @@ it('needs device write access to change remote access', function () {
     $this->device->forceFill(['user_id' => $viewer->id])->save();
 
     Livewire::actingAs($viewer)->test(DeviceRemoteAccess::class, ['deviceId' => $this->device->id])
-        ->set('ownerEmail', 'x@example.org')
-        ->call('save')
+        ->assertSee(SS_EMAIL)
+        ->set('remoteOwners', [])
+        ->call('saveRemoteAccess')
         ->assertForbidden();
-    expect($this->device->fresh()->remote_owner_email)->toBe(SS_EMAIL);
+    expect($this->device->fresh()->remoteOwnerEmails())->toBe([SS_EMAIL]);
+
+    Livewire::actingAs($viewer)->test(DeviceList::class)
+        ->assertDontSee('ri-home-wifi-line', false)
+        ->call('openRemoteAccess', $this->device->id)
+        ->assertForbidden();
 });
 
-it('imports owners from CSV and exports devices with their OS user', function () {
-    $other = Device::create(['rustdesk_id' => '555666777', 'uuid' => 'u-2', 'hostname' => 'laptop', 'username' => 'jdoe']);
+it('opens remote access from the Devices row and suggests the Windows user', function () {
+    $pc = Device::create(['rustdesk_id' => '555666777', 'uuid' => 'u-2', 'hostname' => 'laptop', 'username' => 'CORP\\JDoe']);
 
-    Livewire::actingAs($this->admin)->test(RemoteAccessOwners::class)
-        ->set('csv', "rustdesk_id,email,enabled\n555666777,JDoe@Example.org,1\n".SS_PEER.",,\n000000000,x@example.org,1\n555666777,dup@example.org,1")
-        ->call('import')
-        ->assertSet('summary', 'Imported: 4 rows, 2 updated, 2 errors.');
+    $list = Livewire::actingAs($this->admin)->test(DeviceList::class)
+        ->assertSee('ri-home-wifi-line', false)
+        ->assertSee('Remote access (My PC): on')
+        ->assertSee('Remote access (My PC): off')
+        ->call('openRemoteAccess', $pc->id)
+        ->assertSet('remoteOpen', true)
+        ->assertSee('Add jdoe@example.org') // the domain the owners already have
+        ->call('addRemoteOwner', 'jdoe@example.org')
+        ->assertDontSee('Add jdoe@example.org')
+        ->set('remoteEnabled', true)
+        ->call('saveRemoteAccess')
+        ->assertSet('remoteOpen', false)
+        ->assertSet('bulkResult', 'Remote access for 555666777: saved.');
 
-    expect($other->fresh()->remote_owner_email)->toBe('jdoe@example.org')
-        ->and($other->fresh()->remote_enabled)->toBeTrue()
-        ->and($this->device->fresh()->remote_owner_email)->toBeNull()
-        ->and($this->device->fresh()->remote_enabled)->toBeFalse()
-        ->and(ConsoleAudit::where('action', 'device.remote-access')->count())->toBe(2)
-        ->and(ConsoleAudit::where('action', 'device.remote-access.import')->count())->toBe(1);
+    expect($pc->fresh()->remoteOwnerEmails())->toBe(['jdoe@example.org'])
+        ->and($pc->fresh()->remoteAccessOn())->toBeTrue()
+        ->and(ConsoleAudit::where('action', 'device.remote-owner.add')->where('target_id', '555666777')->count())->toBe(1);
 
-    Livewire::actingAs($this->admin)->test(RemoteAccessOwners::class)->call('export')->assertFileDownloaded();
-    expect(ConsoleAudit::where('action', 'device.remote-access.export')->count())->toBe(1);
+    $list->call('openRemoteAccess', $pc->id)->call('closeRemoteAccess')->assertSet('remoteOpen', false);
+});
+
+it('turns remote access off from the Devices row and ends the open session', function () {
+    ssStart()->assertOk();
+
+    Livewire::actingAs($this->admin)->test(DeviceList::class)
+        ->call('openRemoteAccess', $this->device->id)
+        ->set('remoteEnabled', false)
+        ->call('saveRemoteAccess');
+
+    expect($this->device->fresh()->remote_enabled)->toBeFalse()
+        ->and($this->device->fresh()->remoteOwnerEmails())->toBe([SS_EMAIL])
+        ->and(SelfServiceSession::sole()->end_reason)->toBe('console_change')
+        ->and(ConsoleAudit::where('action', 'device.remote-access')->value('summary'))->toBe('Remote access for '.SS_PEER.' turned off');
+});
+
+it('hides the remote access icon when self-service is off', function () {
+    config(['cortendesk.self_service.enabled' => false]);
+    Livewire::actingAs($this->admin)->test(DeviceList::class)->assertDontSee('ri-home-wifi-line', false);
+});
+
+it('opens remote access only for devices in the actor\'s fleet', function () {
+    $owner = User::factory()->create();
+    $this->device->forceFill(['user_id' => $this->admin->id])->save();
+    $role = \App\Models\Role::create(['name' => 'Device admin', 'permissions' => \App\Models\Role::normalizePermissions(['device' => 'rw'])]);
+    $owner->forceFill(['role_id' => $role->id])->save();
+
+    Livewire::actingAs($owner)->test(DeviceList::class)
+        ->call('openRemoteAccess', $this->device->id)
+        ->assertNotFound();
+});
+
+it('suggests an owner from the Windows user', function (string $username, ?string $expected) {
+    config(['cortendesk.self_service.owner_domain' => 'corp.example']);
+    $device = new Device(['username' => $username]);
+    expect(\App\Services\RemoteOwners::suggestFor($device))->toBe($expected);
+})->with([
+    ['jdoe', 'jdoe@corp.example'],
+    ['CORP\\J.Doe', 'j.doe@corp.example'],
+    ['jdoe@corp.local', 'jdoe@corp.example'],
+    ['Administrator', null],
+    ['', null],
+    ['two words', null],
+]);
+
+it('no longer has the remote access page', function () {
+    $this->actingAs($this->admin)->get('/remote-access')->assertNotFound();
 });

@@ -153,10 +153,6 @@ Route::middleware('auth')->group(function () {
         ->whereNumber('device')->name('devices.show')
         ->middleware('console-can:device,r');
 
-    // Self-service remote owners: export and CSV import (docs/self-service-remote.md).
-    Route::view('/remote-access', 'remote-access.index')->name('remote-access')
-        ->middleware('console-can:device,rw');
-
     Route::view('/settings', 'settings.index')->name('settings')
         ->middleware('console-can:setting,r');
 

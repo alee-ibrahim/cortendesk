@@ -67,10 +67,24 @@ class SelfService
         return match (true) {
             $device === null || $device->trashed() => 'unknown_device',
             $device->status !== Device::STATUS_ACTIVE => 'device_not_approved',
-            Device::normalizeRemoteEmail($device->remote_owner_email) !== $email => 'not_owner',
+            ! $device->isRemoteOwner($email) => 'not_owner',
             ! $device->remote_enabled => 'remote_disabled',
             default => null,
         };
+    }
+
+    /**
+     * Who else is connected to this device from /my right now, or null. One
+     * self-service session per device: a second owner waits until the first
+     * disconnects (or their page stops pinging and the sweep ends it).
+     */
+    public static function inUseBy(Device $device, string $email): ?string
+    {
+        return SelfServiceSession::query()->live()
+            ->where('device_id', $device->id)
+            ->where('email', '!=', $email)
+            ->orderByDesc('id')
+            ->value('email');
     }
 
     /**

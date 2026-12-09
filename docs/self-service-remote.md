@@ -14,11 +14,12 @@ Off by default.
    The `Cf-Access-Authenticated-User-Email` header and the `CF_Authorization` cookie are never used.
    Anything that does not verify, or a missing setting, is refused (403). No console account,
    session or cookie is created.
-3. `GET /my` lists the devices whose **owner email** is that email **and** whose **remote access**
-   is on. One device connects at once; several show a list with online/offline; none shows
+3. `GET /my` lists the devices that have that email among their **owners** (a device may have
+   several, a person several devices) **and** whose **remote access** is on. One device connects at once; several show a list with online/offline; none shows
    "No PC assigned, contact IT".
 4. `POST /my/start` opens a session (like a share link's viewer, never shown or reusable): one per
-   person and device (a new one replaces the old), at most `CORTENDESK_SELF_SERVICE_MAX_MINUTES`
+   device. If another owner is connected, the device shows "In use by <email>" and start is refused
+   (409 `in_use`); the same person connecting again replaces their own session. At most `CORTENDESK_SELF_SERVICE_MAX_MINUTES`
    long. The web client connects as `web-self-<session>` (so an ID whitelist of `web-*` admits it),
    with an ID-server ticket bound to that device.
 5. When the device asks for its password, the web client posts the salt to `/my/password` and gets
@@ -55,19 +56,21 @@ proxy.
 | `CORTENDESK_SELF_SERVICE_ACCESS_AUD` | The Access application's AUD tag |
 | `CORTENDESK_PUBLIC_URL` | The public address, e.g. `https://rd.example.org`. `APP_URL` stays the console's. |
 | `CORTENDESK_SELF_SERVICE_MAX_MINUTES` | Longest session (default 480) |
+| `CORTENDESK_SELF_SERVICE_OWNER_DOMAIN` | Domain for the `<Windows user>@domain` owner suggestion (optional) |
 
 The origin must not be reachable except through Cloudflare: the token proves who the person is,
 the network path keeps everything else (`/login`, `/api`, …) away from the internet.
 
 ## Console
 
-- Device page → **Remote access (My PC)**: owner email and on/off. Shows the device's signed-in OS
-  user to help, and warns when there is no escrowed password.
-- **Remote access** (sidebar, device write access): export every device with its OS `username`,
-  edit `email`/`enabled`, preview and import (`rustdesk_id,email[,enabled]`). Nothing is matched
-  automatically.
-- Every change is in the console log (`device.remote-access`, `.import`, `.export`). Taking access
-  away ends that device's open sessions at once.
+- Devices list → the **Remote access** icon on a row (device write access; green when on), or the
+  device page card **Remote access (My PC)**: on/off and the owners (add by email, remove with ×).
+  When the device's signed-in Windows user is known, one click adds `<user>@<domain>`
+  (`CORTENDESK_SELF_SERVICE_OWNER_DOMAIN`, else the domain most owners already have). Nothing is
+  saved until Save. Remote access needs at least one owner. Warns when there is no escrowed password.
+- Every change is in the console log: `device.remote-owner.add`, `device.remote-owner.remove`,
+  `device.remote-access` (on/off). Turning access off ends the device's open session; removing an
+  owner ends theirs.
 
 ## What the self-service client allows
 

@@ -28,6 +28,8 @@
         .ss-badge { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; margin-left: 6px; }
         .ss-on { background: #12361f; color: #5fd08a; }
         .ss-off { background: #2a2d33; color: #9aa3ad; }
+        .ss-busy { background: #3a2a12; color: #f0b45a; }
+        div.ss-card { opacity: .75; }
         .ss-msg { text-align: center; padding-top: 12vh; }
         .ss-msg > i { font-size: 48px; color: #8fa3bf; }
         .ss-foot { color: #6f7884; font-size: 12px; margin-top: 32px; }

@@ -96,6 +96,9 @@ return [
         'public_url' => rtrim(trim((string) env('CORTENDESK_PUBLIC_URL', '')), '/'),
         // Longest session, in minutes (default 8 hours).
         'max_minutes' => max(5, (int) env('CORTENDESK_SELF_SERVICE_MAX_MINUTES', 480)),
+        // Domain for the "<Windows user>@domain" owner suggestion; empty = the
+        // domain most owners already have.
+        'owner_domain' => trim((string) env('CORTENDESK_SELF_SERVICE_OWNER_DOMAIN', '')),
     ],
 
     /*

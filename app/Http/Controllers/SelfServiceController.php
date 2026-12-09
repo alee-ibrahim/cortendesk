@@ -28,9 +28,9 @@ use Symfony\Component\HttpFoundation\Response;
  * escrowed address-book password signs in, so nobody has to accept.
  *
  * Each connect is an internal session like a share link's viewer: one per
- * person and device, at most max_minutes long, and every ping re-checks the
- * token, the owner, the remote flag and the feature flag (the middleware and
- * check() below). A session that fails any of them ends, and the device is
+ * device (another owner sees "In use by" until the first disconnects), at
+ * most max_minutes long, and every ping re-checks the token, the owner, the
+ * remote flag and the feature flag (the middleware and check() below). A session that fails any of them ends, and the device is
  * asked to close its connections (SelfService::end).
  *
  * Routes: GET /my, POST /my/start, /my/ping, /my/end, /my/password.
@@ -54,6 +54,10 @@ class SelfServiceController extends Controller
                 return $this->message('Not available', 'This PC is not assigned to you, or remote access to it is off. Contact IT.', 'ri-forbid-line', 403);
             }
 
+            if ($busy = SelfService::inUseBy($device, $email)) {
+                return $this->inUse($busy);
+            }
+
             return $this->client($device, $devices->count() > 1);
         }
 
@@ -63,11 +67,13 @@ class SelfServiceController extends Controller
             return $this->message('No PC assigned', 'No PC is set up for remote access for '.$email.'. Contact IT.', 'ri-computer-line');
         }
 
-        if ($devices->count() === 1) {
+        $inUse = $devices->mapWithKeys(fn (Device $d) => [$d->id => SelfService::inUseBy($d, $email)])->filter();
+
+        if ($devices->count() === 1 && ! $inUse->has($devices->first()->id)) {
             return $this->client($devices->first(), false);
         }
 
-        return response()->view('self-service.list', ['email' => $email, 'devices' => $devices]);
+        return response()->view('self-service.list', ['email' => $email, 'devices' => $devices, 'inUse' => $inUse]);
     }
 
     /** Open a session for one device and hand out what the web client needs. */
@@ -92,11 +98,18 @@ class SelfServiceController extends Controller
 
         $key = Str::random(48);
         $replaced = collect();
-        $session = DB::transaction(function () use ($device, $email, $key, $request, &$replaced) {
-            // One session per person and device: a new connect replaces the old.
+        $busy = null;
+        $session = DB::transaction(function () use ($device, $email, $key, $request, &$replaced, &$busy) {
+            // One session per device: someone else connected keeps it, and the
+            // same person reconnecting replaces their own.
             Device::query()->whereKey($device->id)->lockForUpdate()->first();
+            if ($busy = SelfService::inUseBy($device, $email)) {
+                return null;
+            }
+            // Not live: this person's own earlier session, or someone's page
+            // that stopped pinging and the sweep has not ended yet.
             $replaced = SelfServiceSession::query()
-                ->where('device_id', $device->id)->where('email', $email)->whereNull('ended_at')->get();
+                ->where('device_id', $device->id)->whereNull('ended_at')->get();
 
             return SelfServiceSession::create([
                 'device_id' => $device->id,
@@ -110,6 +123,11 @@ class SelfServiceController extends Controller
                 'expires_at' => now()->addMinutes(SelfService::maxMinutes()),
             ]);
         });
+        if ($session === null) {
+            $this->deny($request, $email, $wanted, 'in_use');
+
+            return $this->refuse(409, 'in_use', 'This PC is in use by '.$busy.'. Try again when they disconnect.');
+        }
         foreach ($replaced as $old) {
             SelfService::end($old, 'replaced', $request);
         }
@@ -260,6 +278,11 @@ class SelfServiceController extends Controller
             'hasList' => $hasList,
             'messages' => $messages,
         ]);
+    }
+
+    private function inUse(string $email): Response
+    {
+        return $this->message('PC in use', 'This PC is in use by '.$email.'. Try again when they disconnect.', 'ri-user-line', 409);
     }
 
     private function message(string $title, string $message, string $icon, int $status = 200): Response
