@@ -71,6 +71,13 @@ class ConsoleAuditList extends Component
         'device.share.open' => 'Share link opened',
         'device.share.revoke' => 'Share link ended',
         'device.destroy' => 'Device destroyed',
+        'device.remote-access' => 'Remote access changed',
+        'device.remote-access.import' => 'Remote access owners imported',
+        'device.remote-access.export' => 'Remote access owners exported',
+        'self_service.connect' => 'Self-service connect',
+        'self_service.end' => 'Self-service session ended',
+        'self_service.denied' => 'Self-service denied',
+        'self_service.password' => 'Self-service device password used',
         'group.create' => 'Group created',
         'group.update' => 'Group updated',
         'group.delete' => 'Group deleted',
@@ -129,6 +136,7 @@ class ConsoleAuditList extends Component
         'settings' => 'Settings',
         'setup' => 'Setup',
         'logs' => 'Logs',
+        'self_service' => 'Self-service remote',
     ];
 
     #[Url(except: '')]
