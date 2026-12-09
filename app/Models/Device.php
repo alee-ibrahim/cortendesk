@@ -70,6 +70,7 @@ class Device extends Model
             'strategy_acked_options' => 'array',
             'strategy_acked_at' => 'datetime',
             'strategy_sent_at' => 'datetime',
+            'remote_enabled' => 'boolean',
         ];
     }
 
@@ -140,6 +141,29 @@ class Device extends Model
     public function canBeControlled(): bool
     {
         return $this->platform() !== 'ios';
+    }
+
+    /**
+     * Normalised form of a self-service owner email: trimmed and lowercased,
+     * null when blank. The column is matched exactly against the verified
+     * Cloudflare Access email, which is lowercased the same way.
+     */
+    public static function normalizeRemoteEmail(?string $email): ?string
+    {
+        $email = mb_strtolower(trim((string) $email));
+
+        return $email === '' ? null : $email;
+    }
+
+    /**
+     * Devices a self-service user may reach from /my: approved, not in the
+     * recycle bin, remote enabled, and assigned to exactly this email.
+     */
+    public function scopeSelfServiceFor(Builder $query, string $email): Builder
+    {
+        return $query->approved()
+            ->where('remote_enabled', true)
+            ->where('remote_owner_email', self::normalizeRemoteEmail($email));
     }
 
     /** Approved (visible) devices only. */
