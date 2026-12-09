@@ -6,9 +6,10 @@ use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Http;
 
 /**
- * A small Microsoft Graph + Entra token endpoint for tests (self-service
- * owners by Entra object ID). Answers the requests App\Services\EntraDirectory
- * makes: the client credentials token, GET /users/{id|upn}, and GET /users
+ * A small Microsoft Graph for tests (self-service owners by Entra object ID).
+ * Answers the requests App\Services\EntraDirectory makes with the console
+ * admin's delegated token (signIn() puts one in the session):
+ * GET /users/{id|upn}, and GET /users
  * with the $filter forms it uses (mail, proxyAddresses, onPremisesSamAccountName)
  * or a $search over displayName / mail / userPrincipalName.
  *
@@ -16,7 +17,7 @@ use Illuminate\Support\Facades\Http;
  */
 class FakeGraph
 {
-    public const TENANT = '00000000-0000-4000-8000-000000000001';
+    public const TOKEN = 'fake-delegated-token';
 
     /** @var list<array<string, mixed>> raw Graph users */
     public static array $users = [];
@@ -29,8 +30,6 @@ class FakeGraph
     /** @var list<string> every Graph URL asked, in order */
     public static array $requests = [];
 
-    public static int $tokens = 0;
-
     /** @param  list<array<string, mixed>>  $users */
     public static function reset(array $users = []): void
     {
@@ -38,12 +37,13 @@ class FakeGraph
         self::$down = false;
         self::$status = 0;
         self::$requests = [];
-        self::$tokens = 0;
-        config([
-            'cortendesk.self_service.graph.tenant' => self::TENANT,
-            'cortendesk.self_service.graph.client_id' => 'graph-client',
-            'cortendesk.self_service.graph.client_secret' => 'graph-secret',
-        ]);
+        config(['cortendesk.self_service.directory_scope' => 'https://graph.microsoft.com/User.Read.All']);
+    }
+
+    /** The console admin signed in with SSO: their delegated token is in the session. */
+    public static function signIn(int $expiresIn = 3600): void
+    {
+        \App\Services\EntraDirectory::remember(session()->driver(), self::TOKEN, $expiresIn);
     }
 
     public static function user(string $oid, string $upn, ?string $mail, string $name, array $extra = []): array
@@ -74,17 +74,6 @@ class FakeGraph
     public static function respond(Request $request)
     {
         $url = $request->url();
-        if (str_starts_with($url, 'https://login.microsoftonline.com/')) {
-            if (! str_contains($url, '/oauth2/v2.0/token') || $request['grant_type'] !== 'client_credentials') {
-                return Http::response('', 400);
-            }
-            if (self::$down) {
-                return Http::response('down', 503);
-            }
-            self::$tokens++;
-
-            return Http::response(['access_token' => 'fake-token-'.self::$tokens, 'expires_in' => 3599, 'token_type' => 'Bearer']);
-        }
         if (! str_starts_with($url, 'https://graph.microsoft.com/v1.0/')) {
             return null;
         }
@@ -95,7 +84,7 @@ class FakeGraph
         if (self::$status !== 0) {
             return Http::response(['error' => ['code' => 'Authorization_RequestDenied']], self::$status);
         }
-        if (! str_starts_with($request->header('Authorization')[0] ?? '', 'Bearer fake-token-')) {
+        if (($request->header('Authorization')[0] ?? '') !== 'Bearer '.self::TOKEN) {
             return Http::response('', 401);
         }
 

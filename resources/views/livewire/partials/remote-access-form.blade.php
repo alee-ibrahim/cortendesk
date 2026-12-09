@@ -22,8 +22,8 @@
             @foreach ($remoteOwners as $owner)
                 <span class="badge {{ $owner['oid'] ? 'bg-info-subtle text-info' : 'bg-warning-subtle text-warning' }} d-inline-flex align-items-center fs-13"
                       wire:key="ra-o-{{ $raDevice->id }}-{{ $owner['key'] }}"
-                      title="{{ $owner['oid'] ? 'Entra object ID '.$owner['oid'].($owner['upn'] ? ' · UPN '.$owner['upn'] : '') : 'Not found in Entra ID yet: grants nothing until resolved' }}">
-                    {{ $owner['label'] }}@unless ($owner['oid']) · unresolved @endunless
+                      title="{{ $owner['oid'] ? 'Entra object ID '.$owner['oid'].($owner['upn'] ? ' · UPN '.$owner['upn'] : '') : 'No Entra object ID: grants nothing. Remove it and pick the person again.' }}">
+                    {{ $owner['label'] }}@unless ($owner['oid']) · no Entra ID @endunless
                     <button type="button" class="btn-close ms-2" style="font-size: .55rem;" aria-label="Remove {{ $owner['label'] }}"
                             title="Remove {{ $owner['label'] }}" wire:click="removeRemoteOwner(@js($owner['key']))"></button>
                 </span>

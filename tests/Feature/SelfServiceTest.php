@@ -84,6 +84,15 @@ function ssFakeCerts(): void
         if (($graph = FakeGraph::respond($request)) !== null) {
             return $graph;
         }
+        if ($request->url() === 'https://'.SS_TEAM.'.cloudflareaccess.com/cdn-cgi/access/get-identity') {
+            $GLOBALS['ss_identity_asked'] = ($GLOBALS['ss_identity_asked'] ?? 0) + 1;
+            $identity = $GLOBALS['ss_identity'] ?? null;
+            $cookie = $request->header('Cookie')[0] ?? '';
+
+            return $identity === null || ! str_starts_with($cookie, 'CF_Authorization=ey')
+                ? Http::response(['err' => 'no'], 401)
+                : Http::response($identity);
+        }
         if ($request->url() !== 'https://'.SS_TEAM.'.cloudflareaccess.com/cdn-cgi/access/certs') {
             return Http::response('', 404);
         }
@@ -95,9 +104,29 @@ function ssFakeCerts(): void
     });
 }
 
-/** A Cloudflare Access application token; $claims override the defaults. */
+/** The object ID FakeGraph's directory has for this mail, UPN or alias, or null. */
+function ssOidFor(?string $email): ?string
+{
+    foreach (ssDirectory() as $u) {
+        $names = array_map('strtolower', array_merge([$u['userPrincipalName'], (string) $u['mail']], array_map(fn ($p) => substr($p, 5), $u['proxyAddresses'])));
+        if ($email !== null && in_array(strtolower($email), $names, true)) {
+            return $u['id'];
+        }
+    }
+
+    return null;
+}
+
+/**
+ * A Cloudflare Access application token; $claims override the defaults. Like
+ * Access with `oid` among the identity provider's OIDC claims, it carries the
+ * person's object ID in `custom` (pass 'custom' => null for a token without).
+ */
 function ssJwt(array $claims = [], string $kid = 'kid-1', ?string $signWithKid = null): string
 {
+    if (! array_key_exists('custom', $claims) && ($oid = ssOidFor($claims['email'] ?? SS_EMAIL)) !== null) {
+        $claims['custom'] = ['oid' => $oid];
+    }
     $payload = array_filter($claims + [
         'aud' => [SS_AUD],
         'email' => SS_EMAIL,
@@ -154,7 +183,10 @@ beforeEach(function () {
         'cortendesk.server_secret' => SS_SECRET,
     ]);
     ssCerts();
+    $GLOBALS['ss_identity'] = null;
+    $GLOBALS['ss_identity_asked'] = 0;
     FakeGraph::reset(ssDirectory());
+    FakeGraph::signIn(); // the console admin signed in with SSO
     ssFakeCerts();
     $this->admin = User::factory()->admin()->create();
     $this->device = Device::create(['rustdesk_id' => SS_PEER, 'uuid' => 'u-1', 'hostname' => 'office-pc']);
@@ -492,96 +524,63 @@ it('lets a stale session of another owner go once it stops pinging', function ()
 
 // --- Entra object ID --------------------------------------------------------
 
-it('matches the owner by object ID whether they sign in with mail or UPN', function () {
-    // Owner stored from the UPN; Access says mail (or the reverse, or an alias).
+it('matches the owner by object ID whatever email the person signs in with', function () {
+    // Owner stored from the UPN; Access says mail, UPN or an alias: the oid claim is the same.
     ssOwn($this->device, SS_UPN);
-    ssStart(ssJwt(['email' => 'Staff@Example.ORG']))->assertOk();
-    SelfServiceSession::query()->each(fn ($s) => SelfService::end($s, 'closed'));
-    ssStart(ssJwt(['email' => SS_UPN]))->assertOk();
-    SelfServiceSession::query()->whereNull('ended_at')->each(fn ($s) => SelfService::end($s, 'closed'));
-    ssStart(ssJwt(['email' => 'staff.alias@example.org']))->assertOk();
+    foreach (['Staff@Example.ORG', SS_UPN, 'staff.alias@example.org'] as $email) {
+        ssStart(ssJwt(['email' => $email]))->assertOk();
+        SelfServiceSession::query()->whereNull('ended_at')->each(fn ($s) => SelfService::end($s, 'closed'));
+    }
 
-    expect(SelfServiceSession::query()->pluck('entra_oid')->unique()->all())->toBe([SS_OID])
+    expect(SelfServiceSession::query()->pluck('entra_oid')->unique()->values()->all())->toBe([SS_OID])
         ->and(SelfServiceSession::query()->orderBy('id')->pluck('email')->all())
-        ->toBe([SS_EMAIL, SS_UPN, 'staff.alias@example.org']);
+        ->toBe([SS_EMAIL, SS_UPN, 'staff.alias@example.org'])
+        ->and(FakeGraph::$requests)->toBe([]); // /my never calls Graph
 });
 
-it('resolves UPN, mail and alias to the same object ID', function () {
-    $directory = app(\App\Services\EntraDirectory::class);
-
-    expect($directory->find(SS_UPN)['oid'])->toBe(SS_OID)
-        ->and($directory->find(strtoupper(SS_EMAIL))['oid'])->toBe(SS_OID)
-        ->and($directory->find('staff.alias@example.org')['oid'])->toBe(SS_OID)
-        ->and($directory->find(SS_OID)['upn'])->toBe(SS_UPN)
-        ->and($directory->find('nobody@example.org'))->toBeNull()
-        ->and($directory->find("o'brien@example.org"))->toBeNull();
-    expect(collect(FakeGraph::$requests)->contains(fn ($u) => str_contains($u, rawurlencode("'o''brien@example.org'"))))->toBeTrue();
+it('takes the object ID from the custom claims, case-insensitive, also as a list', function () {
+    ssStart(ssJwt(['email' => 'someone-new@example.org', 'custom' => ['oid' => strtoupper(SS_OID)]]))->assertOk();
+    SelfServiceSession::query()->each(fn ($s) => SelfService::end($s, 'closed'));
+    ssStart(ssJwt(['email' => 'someone-new@example.org', 'custom' => ['oid' => [SS_OID]]]))->assertOk();
+    expect(SelfServiceSession::query()->pluck('entra_oid')->unique()->values()->all())->toBe([SS_OID])
+        ->and($GLOBALS['ss_identity_asked'])->toBe(0);
 });
 
-it('caches the sign-in lookup and reuses the Graph token', function () {
-    ssStart()->assertOk();
-    $asked = count(FakeGraph::$requests);
-    ssStart()->assertOk();
-    $this->withHeaders(ssHeaders())->get('/my')->assertOk();
+it('asks get-identity when the token has no object ID, with the same token', function () {
+    $GLOBALS['ss_identity'] = ['email' => SS_EMAIL, 'oidc_fields' => ['oid' => SS_OID], 'idp' => ['type' => 'azureAD']];
+    $jwt = ssJwt(['custom' => null]);
 
-    expect(count(FakeGraph::$requests))->toBe($asked)->and(FakeGraph::$tokens)->toBe(1);
+    ssStart($jwt)->assertOk();
+    ssStart($jwt)->assertOk(); // cached for this token
+    expect(SelfServiceSession::query()->latest('id')->value('entra_oid'))->toBe(SS_OID)
+        ->and($GLOBALS['ss_identity_asked'])->toBe(1);
 
-    $this->travel(\App\Services\EntraDirectory::SIGN_IN_TTL + 1)->seconds();
-    ssStart()->assertOk();
-    expect(count(FakeGraph::$requests))->toBeGreaterThan($asked);
+    // The custom form of the answer too.
+    $GLOBALS['ss_identity'] = ['email' => SS_EMAIL, 'custom' => ['oid' => SS_OID]];
+    ssStart(ssJwt(['custom' => null, 'iat' => time() - 5]))->assertOk();
+    expect($GLOBALS['ss_identity_asked'])->toBe(2);
 });
 
-it('takes the object ID from the Access token when the identity provider passes it', function () {
-    ssStart(ssJwt(['email' => 'not-in-graph@example.org', 'custom' => ['oid' => strtoupper(SS_OID)]]))->assertOk();
-    expect(SelfServiceSession::sole()->entra_oid)->toBe(SS_OID)
-        ->and(FakeGraph::$requests)->toBe([]);
-
-    // Anything that is not an object ID is ignored: Graph decides.
-    ssStart(ssJwt(['email' => 'other@example.org', 'custom' => ['oid' => 'not-a-uuid']]))->assertForbidden();
-    expect(implode("\n", ssDenied()))->toContain('not_owner');
-});
-
-it('refuses a disabled account, and someone Entra does not know', function () {
-    ssOwn($this->device, SS_EMAIL, 'gone@example.org');
-
-    ssStart(ssJwt(['email' => 'gone@example.org']))->assertForbidden()->assertJsonPath('reason', 'account_disabled');
-    $this->withHeaders(ssHeaders(ssJwt(['email' => 'nobody@example.org'])))->get('/my')
-        ->assertForbidden()->assertSee('not available for nobody@example.org');
-    $log = implode("\n", ssDenied());
-    expect($log)->toContain('account_disabled')->toContain('not_in_directory')
-        ->and(SelfServiceSession::count())->toBe(0);
-});
-
-it('fails closed when Graph is down or refuses, and logs it', function (string $how) {
+it('refuses a token without an object ID, audited as missing_oid', function (?array $identity) {
+    $GLOBALS['ss_identity'] = $identity;
     $file = tempnam(sys_get_temp_dir(), 'audit');
     config(['cortendesk.audit_log' => true, 'logging.channels.cortendesk_audit.handler_with.stream' => $file]);
     Log::forgetChannel(AuditLogStream::CHANNEL);
-    match ($how) {
-        'down' => FakeGraph::$down = true,
-        'not consented' => FakeGraph::$status = 403,
-        'not configured' => config(['cortendesk.self_service.graph.client_secret' => '']),
-    };
 
-    ssStart()->assertStatus(503)->assertJsonPath('reason', 'graph_unavailable');
-    $this->withHeaders(ssHeaders())->get('/my')->assertStatus(503)->assertSee('Try again');
+    ssStart(ssJwt(['custom' => null]))->assertForbidden()->assertJsonPath('reason', 'missing_oid');
+    $this->withHeaders(ssHeaders(ssJwt(['custom' => ['oid' => 'not-a-uuid']])))->get('/my')
+        ->assertForbidden()->assertSee('did not say who you are');
 
     expect(SelfServiceSession::count())->toBe(0)
-        ->and(implode("\n", ssDenied()))->toContain('graph_unavailable');
+        ->and(implode("\n", ssDenied()))->toContain('missing_oid');
     $denied = collect(array_map(fn ($l) => json_decode($l, true), array_filter(explode("\n", (string) file_get_contents($file)))))
         ->firstWhere('event', 'self_service.denied');
-    expect($denied)->toMatchArray(['email' => SS_EMAIL, 'reason' => 'graph_unavailable'])->not->toHaveKey('oid');
-})->with(['down', 'not consented', 'not configured']);
-
-it('keeps a live session going through a Graph outage while the lookup is cached', function () {
-    $session = ssStart()->assertOk()->json('session');
-    FakeGraph::$down = true;
-    ssPing($session)->assertOk();
-
-    // Once the cached answer is gone, pings are refused (not ended) and the sweep cuts the page.
-    $this->travel(\App\Services\EntraDirectory::SIGN_IN_TTL + 1)->seconds();
-    ssPing($session)->assertStatus(503);
-    expect(SelfService::sweep())->toBe(1);
-});
+    expect($denied)->toMatchArray(['email' => SS_EMAIL, 'reason' => 'missing_oid'])->not->toHaveKey('oid');
+})->with([
+    'get-identity refuses' => [null],
+    'get-identity has no oid' => [['email' => SS_EMAIL, 'idp' => ['type' => 'azureAD']]],
+    'get-identity is someone else' => [['email' => 'other@example.org', 'custom' => ['oid' => SS_OID]]],
+]);
 
 it('puts the object ID on every audit line', function () {
     $file = tempnam(sys_get_temp_dir(), 'audit');
@@ -594,46 +593,57 @@ it('puts the object ID on every audit line', function () {
     $lines = collect(array_map(fn ($l) => json_decode($l, true), array_filter(explode("\n", (string) file_get_contents($file)))))
         ->where('source', 'self_service');
     expect($lines->pluck('event')->all())->toContain('self_service.connect', 'self_service.end')
-        ->and($lines->pluck('oid')->unique()->all())->toBe([SS_OID])
-        ->and($lines->pluck('email')->unique()->all())->toBe([SS_EMAIL])
+        ->and($lines->pluck('oid')->unique()->values()->all())->toBe([SS_OID])
+        ->and($lines->pluck('email')->unique()->values()->all())->toBe([SS_EMAIL])
         ->and(ConsoleAudit::where('action', 'self_service.connect')->value('summary'))->toContain('[oid '.SS_OID.']');
 });
 
 it('ends a session when another person signs in on the same page', function () {
     $session = ssStart()->json('session');
     // Same email text is not enough: the object ID must be the same.
-    ssPing($session, ssJwt(['email' => SS_EMAIL, 'custom' => ['oid' => '22222222-2222-4222-8222-222222222222']]))->assertStatus(410);
+    ssPing($session, ssJwt(['custom' => ['oid' => '22222222-2222-4222-8222-222222222222']]))->assertStatus(410);
     expect(SelfServiceSession::sole()->end_reason)->toBe('identity_changed');
 });
 
-it('grants nothing to an owner row that is not resolved yet', function () {
+it('grants nothing to an owner row without an object ID', function () {
     $this->device->remoteOwners()->update(['entra_oid' => null]);
     ssStart()->assertForbidden();
     expect(implode("\n", ssDenied()))->toContain('not_owner');
 });
 
-it('resolves pending owners with the command, dropping duplicates', function () {
-    $this->device->remoteOwners()->delete();
-    $other = Device::create(['rustdesk_id' => '555666777', 'uuid' => 'u-2', 'hostname' => 'laptop']);
-    DeviceRemoteOwner::create(['device_id' => $this->device->id, 'email' => SS_UPN]);
-    DeviceRemoteOwner::create(['device_id' => $this->device->id, 'email' => SS_EMAIL]); // the same person again
-    DeviceRemoteOwner::create(['device_id' => $other->id, 'email' => 'nobody@example.org']);
+it('looks people up with the admin\'s own delegated token', function () {
+    \App\Services\EntraDirectory::forget();
+    $directory = app(\App\Services\EntraDirectory::class);
+    expect(fn () => $directory->find(SS_UPN))->toThrow(\App\Services\EntraSignInRequired::class);
 
-    FakeGraph::$down = true;
-    $this->artisan('cortendesk:remote-owners:resolve')->assertFailed();
-    expect(DeviceRemoteOwner::whereNotNull('entra_oid')->count())->toBe(0);
+    FakeGraph::signIn();
+    expect($directory->find(SS_UPN)['oid'])->toBe(SS_OID)
+        ->and($directory->find(strtoupper(SS_EMAIL))['oid'])->toBe(SS_OID)
+        ->and($directory->find('staff.alias@example.org')['oid'])->toBe(SS_OID)
+        ->and($directory->find(SS_OID)['upn'])->toBe(SS_UPN)
+        ->and($directory->find('nobody@example.org'))->toBeNull()
+        ->and($directory->find("o'brien@example.org"))->toBeNull();
+    expect(collect(FakeGraph::$requests)->contains(fn ($u) => str_contains($u, rawurlencode("'o''brien@example.org'"))))->toBeTrue()
+        // Kept encrypted, never as the bare token.
+        ->and(json_encode(session()->all()))->not->toContain(FakeGraph::TOKEN);
 
-    FakeGraph::$down = false;
-    $this->artisan('cortendesk:remote-owners:resolve')
-        ->expectsOutput('Resolved 1, unresolved 1, duplicates removed 1.')
-        ->assertSuccessful();
+    // Expired, or refused by Graph: sign in again.
+    FakeGraph::signIn(30);
+    expect(fn () => $directory->find(SS_UPN))->toThrow(\App\Services\EntraSignInRequired::class);
+    FakeGraph::signIn();
+    FakeGraph::$status = 401;
+    expect(fn () => $directory->find(SS_UPN))->toThrow(\App\Services\EntraSignInRequired::class)
+        ->and(session(\App\Services\EntraDirectory::SESSION_TOKEN))->toBeNull();
+});
 
-    $row = $this->device->remoteOwners()->sole();
-    expect($row->only(['entra_oid', 'upn', 'mail', 'display_name']))
-        ->toBe(['entra_oid' => SS_OID, 'upn' => SS_UPN, 'mail' => SS_EMAIL, 'display_name' => 'Staff Person'])
-        ->and($row->resolved_at)->not->toBeNull()
-        ->and($other->remoteOwners()->sole()->entra_oid)->toBeNull();
-    ssStart()->assertOk();
+it('asks for the directory scope at console SSO sign-in, and keeps nothing without it', function () {
+    \App\Models\Setting::put('oidc_scopes', 'openid email profile');
+    expect(app(\App\Services\OidcService::class)->scopes())->toBe('openid email profile https://graph.microsoft.com/User.Read.All');
+    config(['cortendesk.self_service.directory_scope' => '']);
+    expect(app(\App\Services\OidcService::class)->scopes())->toBe('openid email profile');
+
+    \App\Services\EntraDirectory::remember(session()->driver(), 'tok', 3600);
+    expect(session(\App\Services\EntraDirectory::SESSION_TOKEN))->toBeNull();
 });
 
 // --- console --------------------------------------------------------------
@@ -740,6 +750,19 @@ it('says when Entra cannot be searched and adds nobody', function () {
         ->call('addRemoteOwner', FakeGraph::oid('jdoe@example.org'))
         ->assertSee('cannot be reached');
     expect($this->device->fresh()->remoteOwners()->count())->toBe(1);
+});
+
+it('asks the admin to sign in again without a delegated token, and adds nobody by hand', function () {
+    \App\Services\EntraDirectory::forget();
+    Livewire::actingAs($this->admin)->test(DeviceRemoteAccess::class, ['deviceId' => $this->device->id])
+        ->set('remoteNewOwner', 'jane')
+        ->assertSee('sign in again with Microsoft')
+        ->set('remoteNewOwner', 'third@example.org')
+        ->call('saveRemoteAccess')
+        ->assertHasErrors('remoteNewOwner')
+        ->assertSee('sign in again with Microsoft');
+    expect($this->device->fresh()->remoteOwners()->pluck('entra_oid')->all())->toBe([SS_OID])
+        ->and(FakeGraph::$requests)->toBe([]);
 });
 
 it('keeps the owner list out of the browser\'s hands', function () {

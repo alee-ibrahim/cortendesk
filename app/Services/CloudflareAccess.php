@@ -43,6 +43,9 @@ class CloudflareAccess
 
     public const MAX_TOKEN_BYTES = 8192;
 
+    /** How long a get-identity answer is kept for one token (seconds; never past its exp). */
+    public const GET_IDENTITY_TTL = 600;
+
     public static function team(): string
     {
         return (string) config('cortendesk.self_service.access_team');
@@ -81,9 +84,13 @@ class CloudflareAccess
     }
 
     /**
-     * The verified email and, when the identity provider passes it through
-     * (an `oid` claim in the token's `custom` claims, configured on the Access
-     * identity provider), the Entra object ID; else oid is null.
+     * The verified email and the Entra object ID (null when Access has none
+     * for this person). The object ID is the identity provider's `oid` claim,
+     * passed through by Access (OIDC claims on the identity provider): from
+     * the token's `custom` claims, which Access fills on a best-effort basis,
+     * else from the team's get-identity endpoint, asked server-side with this
+     * same verified token (GET_IDENTITY_TTL cache; the answer must be for the
+     * same email).
      *
      * @return array{email: string, oid: ?string}
      *
@@ -165,12 +172,56 @@ class CloudflareAccess
             throw new CloudflareAccessDenied('no_email');
         }
 
-        $custom = $claims['custom'] ?? null;
-        $custom = is_object($custom) ? (array) $custom : (is_array($custom) ? $custom : []);
-        $oid = $custom['oid'] ?? null;
-        $oid = is_string($oid) && EntraDirectory::isOid($oid) ? strtolower($oid) : null;
+        $email = mb_strtolower($email);
+        $custom = json_decode((string) json_encode($claims['custom'] ?? null), true);
+        $oid = self::oidFrom(is_array($custom) ? $custom : []) ?? $this->identityOid($token, $email, (int) $claims['exp']);
 
-        return ['email' => mb_strtolower($email), 'oid' => $oid];
+        return ['email' => $email, 'oid' => $oid];
+    }
+
+    /** An object ID under `oid` in these claims (the value, or the first of a list), or null. */
+    private static function oidFrom(array $claims): ?string
+    {
+        $oid = $claims['oid'] ?? null;
+        $oid = is_array($oid) ? ($oid[0] ?? null) : $oid;
+
+        return is_string($oid) && EntraDirectory::isOid($oid) ? strtolower($oid) : null;
+    }
+
+    /**
+     * The object ID from https://<team>.cloudflareaccess.com/cdn-cgi/access/get-identity,
+     * asked with the already verified token as the CF_Authorization cookie.
+     * Null when it cannot be had; never throws.
+     */
+    private function identityOid(string $token, string $email, int $exp): ?string
+    {
+        $key = 'cortendesk:cf-access:identity-oid:'.hash('sha256', $token);
+        $cached = Cache::get($key);
+        if (is_array($cached)) {
+            return $cached['oid'] ?? null;
+        }
+
+        try {
+            $response = Http::timeout(5)->connectTimeout(3)->acceptJson()->withoutRedirecting()
+                ->withHeaders(['Cookie' => 'CF_Authorization='.$token])
+                ->get(self::issuer().'/cdn-cgi/access/get-identity');
+        } catch (\Throwable) {
+            return null;
+        }
+        $identity = $response->successful() ? $response->json() : null;
+        if (! is_array($identity) || mb_strtolower((string) ($identity['email'] ?? '')) !== $email) {
+            return null;
+        }
+        $oid = null;
+        foreach ([$identity['custom'] ?? null, $identity['oidc_fields'] ?? null, $identity['idp']['claims'] ?? null, $identity] as $claims) {
+            if (is_array($claims) && ($oid = self::oidFrom($claims)) !== null) {
+                break;
+            }
+        }
+        $ttl = min(self::GET_IDENTITY_TTL, max(1, $exp - time()));
+        Cache::put($key, ['oid' => $oid], $oid === null ? min(60, $ttl) : $ttl);
+
+        return $oid;
     }
 
     /**

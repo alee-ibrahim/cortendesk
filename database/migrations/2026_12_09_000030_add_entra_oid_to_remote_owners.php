@@ -1,9 +1,7 @@
 <?php
 
-use App\Services\RemoteOwners;
 use Illuminate\Database\Migrations\Migration;
 use Illuminate\Database\Schema\Blueprint;
-use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schema;
 
 /**
@@ -13,9 +11,9 @@ use Illuminate\Support\Facades\Schema;
  *
  * device_remote_owners gains entra_oid (the key) and upn / mail /
  * display_name (labels only). self_service_sessions gains entra_oid.
- * Existing owners are resolved through Microsoft Graph now; when Graph cannot
- * answer, the row stays unresolved (it grants nothing) and
- * cortendesk:remote-owners:resolve (hourly) finishes the job.
+ * Existing owners keep their email and get no object ID here (no directory
+ * access at migrate time): they grant nothing until IT sets the object ID
+ * (pick the person again in the console, or set entra_oid at deploy).
  */
 return new class extends Migration
 {
@@ -36,14 +34,6 @@ return new class extends Migration
             $table->index(['entra_oid', 'device_id']);
         });
 
-        try {
-            $result = RemoteOwners::resolvePending();
-            Log::info('Self-service owners resolved to Entra object IDs', $result);
-        } catch (\Throwable $e) {
-            Log::warning('Self-service owners not resolved at migrate time; cortendesk:remote-owners:resolve will retry', [
-                'error' => $e->getMessage(),
-            ]);
-        }
     }
 
     public function down(): void

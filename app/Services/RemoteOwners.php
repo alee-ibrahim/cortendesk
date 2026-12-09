@@ -18,8 +18,8 @@ use Illuminate\Support\Facades\DB;
  *
  * An owner, as the console form holds it:
  *   ['key', 'oid', 'email', 'upn', 'mail', 'display_name', 'label']
- * key is the object ID, or "email:<email>" for a row Graph has not resolved
- * yet (it grants nothing until it is).
+ * key is the object ID, or "email:<email>" for a row without one (from
+ * before object IDs; it grants nothing until IT sets the object ID).
  */
 class RemoteOwners
 {
@@ -172,48 +172,6 @@ class RemoteOwners
     }
 
     /**
-     * Give every owner row without an object ID one, from Graph by its email
-     * (UPN, mail or alias). A row whose person is already an owner of the
-     * same device by object ID is a duplicate and goes. Throws
-     * EntraUnavailable when Graph cannot answer.
-     *
-     * @return array{resolved: int, unresolved: int, duplicates: int}
-     */
-    public static function resolvePending(?EntraDirectory $directory = null): array
-    {
-        $directory ??= app(EntraDirectory::class);
-        $result = ['resolved' => 0, 'unresolved' => 0, 'duplicates' => 0];
-
-        DeviceRemoteOwner::query()->whereNull('entra_oid')->orderBy('id')->get()
-            ->each(function (DeviceRemoteOwner $row) use ($directory, &$result) {
-                $user = $directory->find($row->email);
-                if ($user === null) {
-                    $result['unresolved']++;
-
-                    return;
-                }
-                $taken = DeviceRemoteOwner::query()->where('device_id', $row->device_id)
-                    ->where('entra_oid', $user['oid'])->whereKeyNot($row->id)->exists();
-                if ($taken) {
-                    $row->delete();
-                    $result['duplicates']++;
-
-                    return;
-                }
-                $row->forceFill([
-                    'entra_oid' => $user['oid'],
-                    'upn' => self::label($user['upn'], 254),
-                    'mail' => self::label($user['mail'], 254),
-                    'display_name' => self::label($user['display_name'], 255),
-                    'resolved_at' => now(),
-                ])->save();
-                $result['resolved']++;
-            });
-
-        return $result;
-    }
-
-    /**
      * The Windows user a device reports, without domain or realm, or null
      * when there is none or it is a built-in account. DOMAIN\user and
      * user@realm become user.
@@ -231,7 +189,8 @@ class RemoteOwners
     /**
      * The Entra user a device's signed-in Windows user suggests (by
      * on-premises account name, else <user>@<domain> as UPN or mail), or
-     * null. Never throws: no suggestion when Graph cannot answer.
+     * null. Never throws: no suggestion when Graph cannot answer or the admin
+     * has no delegated token.
      */
     public static function suggestFor(Device $device): ?array
     {
@@ -253,6 +212,8 @@ class RemoteOwners
                 $found = $directory->find($user.'@'.$domain);
                 $found = $found && $found['enabled'] && $found['member'] ? $found : null;
             }
+        } catch (EntraSignInRequired) {
+            return null; // the form says to sign in again
         } catch (EntraUnavailable) {
             // Not asked again on every render while Graph is down.
             Cache::put($key, ['user' => null], 60);

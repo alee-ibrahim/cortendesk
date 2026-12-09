@@ -5,6 +5,7 @@ namespace App\Livewire\Concerns;
 use App\Models\Device;
 use App\Models\SelfServiceSession;
 use App\Services\EntraDirectory;
+use App\Services\EntraSignInRequired;
 use App\Services\EntraUnavailable;
 use App\Services\RemoteOwners;
 use App\Services\SelfService;
@@ -20,7 +21,8 @@ use Livewire\Attributes\Locked;
  *
  * Owners are Entra users (matched on /my by object ID). The box takes a
  * name, UPN or mail: three characters or more list matching people from
- * Microsoft Graph to pick from; Add (or Enter) takes the one person a UPN or
+ * Microsoft Graph, read with the admin's own delegated token from their SSO
+ * sign-in (EntraDirectory), to pick from; Add (or Enter) takes the one person a UPN or
  * mail names. The owner list and the matches are server state (#[Locked]):
  * the browser can only add what Graph returned.
  */
@@ -28,6 +30,8 @@ trait EditsRemoteAccess
 {
     /** Most owners one device may have. */
     public const REMOTE_MAX_OWNERS = 50;
+
+    public const SIGN_IN_AGAIN = 'Sign out and sign in again with Microsoft to look people up in Entra ID.';
 
     /** The people picker starts at this many characters. */
     public const REMOTE_SEARCH_MIN = 3;
@@ -85,6 +89,8 @@ trait EditsRemoteAccess
                 array_map(RemoteOwners::fromUser(...), $this->remoteDirectory()->search($term)),
                 fn ($o) => ! in_array($o['key'], $have, true),
             ));
+        } catch (EntraSignInRequired) {
+            $this->addError('remoteNewOwner', self::SIGN_IN_AGAIN);
         } catch (EntraUnavailable) {
             $this->addError('remoteNewOwner', 'Entra ID cannot be searched right now. Try again shortly.');
         }
@@ -103,6 +109,10 @@ trait EditsRemoteAccess
 
         try {
             $user = $oid !== null ? $this->pickedUser($oid) : $this->typedUser(trim($this->remoteNewOwner));
+        } catch (EntraSignInRequired) {
+            $this->addError('remoteNewOwner', self::SIGN_IN_AGAIN);
+
+            return false;
         } catch (EntraUnavailable) {
             $this->addError('remoteNewOwner', 'Entra ID cannot be reached right now. Try again shortly.');
 

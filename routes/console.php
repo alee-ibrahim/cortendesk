@@ -40,6 +40,3 @@ Schedule::command('cortendesk:diagnostics-heartbeat')->everyMinute()->withoutOve
 
 // Self-service remote (/my): cut sessions that stopped pinging or expired.
 Schedule::command('cortendesk:self-service-sweep')->everyMinute()->withoutOverlapping(10, $releaseOnSignals);
-
-// Self-service owners the migration could not resolve to an Entra object ID.
-Schedule::command('cortendesk:remote-owners:resolve')->hourly()->withoutOverlapping(30, $releaseOnSignals);

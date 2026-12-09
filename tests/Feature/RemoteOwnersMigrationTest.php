@@ -3,32 +3,17 @@
 use App\Models\Device;
 use App\Models\DeviceRemoteOwner;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Schema;
-use Tests\Support\FakeGraph;
 
 /*
  * devices.remote_owner_email -> device_remote_owners (several owners per
  * device) -> owners by Entra object ID. The live install has owners set by
- * email: they must survive and be resolved.
+ * email: they must survive (object IDs are set at deploy).
  *
  * The migrations' DDL commits MySQL's open transaction, so RefreshDatabase
  * cannot roll this test back: it puts the schema back and deletes its own
  * rows itself.
  */
-
-const MIG_MEERAS = '06cb089d-9840-40d6-b38b-25756b052493';
-const MIG_ALI = '0be982c1-129d-4366-9c1e-089aa8eb6099';
-
-function migGraph(): void
-{
-    FakeGraph::reset([
-        FakeGraph::user(MIG_MEERAS, 'ahmed.meeras@majlis.gov.mv', 'ahmed.meeras@majlis.gov.mv', 'Ahmed Meeras'),
-        // Stored by UPN; Access signs him in with mail.
-        FakeGraph::user(MIG_ALI, 'ali@majlis.gov.mv', 'ali.ibrahim@majlis.gov.mv', 'Ali Ibrahim'),
-    ]);
-    Http::fake(fn ($request) => FakeGraph::respond($request) ?? Http::response('', 404));
-}
 
 /** Both migrations back as they were, and this test's rows gone. */
 function migRestore(object $m20, object $m30): void
@@ -74,58 +59,32 @@ it('moves the existing owner into device_remote_owners and back', function () {
     }
 });
 
-it('resolves the live owners to Entra object IDs when it migrates', function () {
+it('adds object IDs without touching the owners, and the deploy backfill makes them match', function () {
     $m20 = require database_path('migrations/2026_12_09_000020_add_device_remote_owners.php');
     $m30 = require database_path('migrations/2026_12_09_000030_add_entra_oid_to_remote_owners.php');
-    migGraph();
 
     try {
         $meeras = Device::create(['rustdesk_id' => '241105809', 'uuid' => 'mig-1', 'hostname' => 'admin-meeras']);
         $lap = Device::create(['rustdesk_id' => '390304714', 'uuid' => 'mig-3', 'hostname' => 'it-lounge-lap']);
+        $meeras->forceFill(['remote_enabled' => true])->save();
+        $lap->forceFill(['remote_enabled' => true])->save();
         $m30->down();
         // As live before this release: emails only, Ali's by UPN.
-        DeviceRemoteOwner::create(['device_id' => $meeras->id, 'email' => 'ahmed.meeras@majlis.gov.mv']);
-        DeviceRemoteOwner::create(['device_id' => $lap->id, 'email' => 'ali@majlis.gov.mv']);
+        DB::table('device_remote_owners')->insert([
+            ['device_id' => $meeras->id, 'email' => 'ahmed.meeras@majlis.gov.mv'],
+            ['device_id' => $lap->id, 'email' => 'ali@majlis.gov.mv'],
+        ]);
 
         $m30->up();
-
-        $rows = DeviceRemoteOwner::query()->orderBy('device_id')->get()->keyBy('device_id');
-        expect($rows[$meeras->id]->entra_oid)->toBe(MIG_MEERAS)
-            ->and($rows[$lap->id]->only(['entra_oid', 'email', 'upn', 'mail', 'display_name']))->toBe([
-                'entra_oid' => MIG_ALI, 'email' => 'ali@majlis.gov.mv', 'upn' => 'ali@majlis.gov.mv',
-                'mail' => 'ali.ibrahim@majlis.gov.mv', 'display_name' => 'Ali Ibrahim',
-            ])
-            ->and(Device::query()->selfServiceFor(MIG_ALI)->pluck('id')->all())->toBe([])   // remote_enabled is off
+        expect(DeviceRemoteOwner::query()->orderBy('device_id')->pluck('entra_oid', 'email')->all())
+            ->toBe(['ahmed.meeras@majlis.gov.mv' => null, 'ali@majlis.gov.mv' => null])
             ->and(Schema::hasColumn('self_service_sessions', 'entra_oid'))->toBeTrue();
 
-        // Ali signs in to Access with mail: the same object ID.
-        expect(app(\App\Services\EntraDirectory::class)->forSignIn('ali.ibrahim@majlis.gov.mv')['oid'])->toBe(MIG_ALI);
-        $lap->forceFill(['remote_enabled' => true])->save();
-        expect(Device::query()->selfServiceFor(MIG_ALI)->pluck('id')->all())->toBe([$lap->id]);
-    } finally {
-        migRestore($m20, $m30);
-    }
-});
-
-it('keeps owners unresolved when Graph is down at migrate time', function () {
-    $m20 = require database_path('migrations/2026_12_09_000020_add_device_remote_owners.php');
-    $m30 = require database_path('migrations/2026_12_09_000030_add_entra_oid_to_remote_owners.php');
-    migGraph();
-    FakeGraph::$down = true;
-
-    try {
-        $meeras = Device::create(['rustdesk_id' => '241105809', 'uuid' => 'mig-1', 'hostname' => 'admin-meeras']);
-        $m30->down();
-        DeviceRemoteOwner::create(['device_id' => $meeras->id, 'email' => 'ahmed.meeras@majlis.gov.mv']);
-
-        $m30->up(); // does not throw
-
-        expect(DeviceRemoteOwner::query()->sole()->only(['email', 'entra_oid']))
-            ->toBe(['email' => 'ahmed.meeras@majlis.gov.mv', 'entra_oid' => null]);
-
-        FakeGraph::$down = false;
-        $this->artisan('cortendesk:remote-owners:resolve')->assertSuccessful();
-        expect(DeviceRemoteOwner::query()->sole()->entra_oid)->toBe(MIG_MEERAS);
+        // The deploy step: the two live owners by their known object IDs.
+        DeviceRemoteOwner::where('device_id', $meeras->id)->update(['entra_oid' => '06cb089d-9840-40d6-b38b-25756b052493']);
+        DeviceRemoteOwner::where('device_id', $lap->id)->update(['entra_oid' => '0be982c1-129d-4366-9c1e-089aa8eb6099']);
+        expect(Device::query()->selfServiceFor('0be982c1-129d-4366-9c1e-089aa8eb6099')->pluck('id')->all())->toBe([$lap->id])
+            ->and(Device::query()->selfServiceFor('06cb089d-9840-40d6-b38b-25756b052493')->pluck('id')->all())->toBe([$meeras->id]);
     } finally {
         migRestore($m20, $m30);
     }
