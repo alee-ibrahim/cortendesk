@@ -2,6 +2,7 @@
 
 namespace App\Support;
 
+use App\Http\Middleware\SelfServiceIdentity;
 use App\Models\ConsoleAudit;
 use App\Models\Device;
 use App\Models\SelfServiceSession;
@@ -12,7 +13,7 @@ use Illuminate\Support\Str;
  * Audit for the self-service page (/my): a console log row (shown as the
  * person's email; staff have no console account) and one JSON line on the
  * audit stream, source "self_service", with the fields a log alert needs:
- * email, device, session, reason, ip, cf_ip, country.
+ * email, oid (Entra object ID, once known), device, session, reason, ip, cf_ip, country.
  *
  * Events: self_service.connect, self_service.end, self_service.denied and
  * self_service.password (the device password handed to the web client).
@@ -32,6 +33,7 @@ class SelfServiceAudit
         $cfIp = (string) $request?->header('Cf-Connecting-IP', '');
         $cfIp = filter_var($cfIp, FILTER_VALIDATE_IP) !== false ? $cfIp : null;
         $deviceId = $device?->rustdesk_id;
+        $oid = $session?->entra_oid ?? $request?->attributes->get(SelfServiceIdentity::OID);
 
         $summary = match ($event) {
             'self_service.connect' => 'Self-service connect to '.$deviceId,
@@ -50,7 +52,7 @@ class SelfServiceAudit
                 'action' => $event,
                 'target_type' => $deviceId ? 'device' : null,
                 'target_id' => $deviceId,
-                'summary' => Str::limit($summary, 250),
+                'summary' => Str::limit($summary.(is_string($oid) && $oid !== '' ? ' [oid '.$oid.']' : ''), 250),
                 'ip' => $request ? Str::limit((string) $request->ip(), 45, '') : null,
             ]);
         } catch (\Throwable) {
@@ -59,6 +61,7 @@ class SelfServiceAudit
 
         AuditLogStream::selfService($event, [
             'email' => $email,
+            'oid' => is_string($oid) && $oid !== '' ? $oid : null,
             'device' => $deviceId,
             'device_name' => $device ? (string) ($device->alias ?: $device->hostname) : null,
             'session' => $session?->id,

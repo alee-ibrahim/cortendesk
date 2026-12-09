@@ -22,9 +22,9 @@ use Symfony\Component\HttpFoundation\Response;
  * Self-service remote, "My PC" (docs/self-service-remote.md).
  *
  * Staff open /my behind Cloudflare Access. SelfServiceIdentity has already
- * verified their Access token; this controller only ever uses the email it
- * put on the request. They see the devices IT assigned to that email (and
- * enabled), and connect with the web client unattended: the device's
+ * verified their Access token and found their Entra object ID; this
+ * controller only ever uses the email and object ID it put on the request.
+ * They see the devices IT assigned to that object ID (and enabled), and connect with the web client unattended: the device's
  * escrowed address-book password signs in, so nobody has to accept.
  *
  * Each connect is an internal session like a share link's viewer: one per
@@ -43,7 +43,8 @@ class SelfServiceController extends Controller
     public function show(Request $request): Response
     {
         $email = $this->email($request);
-        $devices = $this->devices($email);
+        $oid = $this->oid($request);
+        $devices = $this->devices($oid);
 
         $wanted = (string) $request->query('d', '');
         if ($wanted !== '') {
@@ -54,7 +55,7 @@ class SelfServiceController extends Controller
                 return $this->message('Not available', 'This PC is not assigned to you, or remote access to it is off. Contact IT.', 'ri-forbid-line', 403);
             }
 
-            if ($busy = SelfService::inUseBy($device, $email)) {
+            if ($busy = SelfService::inUseBy($device, $oid)) {
                 return $this->inUse($busy);
             }
 
@@ -67,7 +68,7 @@ class SelfServiceController extends Controller
             return $this->message('No PC assigned', 'No PC is set up for remote access for '.$email.'. Contact IT.', 'ri-computer-line');
         }
 
-        $inUse = $devices->mapWithKeys(fn (Device $d) => [$d->id => SelfService::inUseBy($d, $email)])->filter();
+        $inUse = $devices->mapWithKeys(fn (Device $d) => [$d->id => SelfService::inUseBy($d, $oid)])->filter();
 
         if ($devices->count() === 1 && ! $inUse->has($devices->first()->id)) {
             return $this->client($devices->first(), false);
@@ -80,12 +81,13 @@ class SelfServiceController extends Controller
     public function start(Request $request): JsonResponse
     {
         $email = $this->email($request);
+        $oid = $this->oid($request);
         $wanted = (string) $request->input('device', '');
         $device = preg_match(self::DEVICE_ID, $wanted)
             ? Device::query()->where('rustdesk_id', $wanted)->first()
             : null;
 
-        if ($reason = SelfService::refusal($device, $email)) {
+        if ($reason = SelfService::refusal($device, $oid)) {
             $this->deny($request, $email, $wanted, $reason);
 
             return $this->refuse(403, 'not_allowed', 'This PC is not assigned to you, or remote access to it is off. Contact IT.');
@@ -99,11 +101,11 @@ class SelfServiceController extends Controller
         $key = Str::random(48);
         $replaced = collect();
         $busy = null;
-        $session = DB::transaction(function () use ($device, $email, $key, $request, &$replaced, &$busy) {
+        $session = DB::transaction(function () use ($device, $email, $oid, $key, $request, &$replaced, &$busy) {
             // One session per device: someone else connected keeps it, and the
             // same person reconnecting replaces their own.
             Device::query()->whereKey($device->id)->lockForUpdate()->first();
-            if ($busy = SelfService::inUseBy($device, $email)) {
+            if ($busy = SelfService::inUseBy($device, $oid)) {
                 return null;
             }
             // Not live: this person's own earlier session, or someone's page
@@ -114,6 +116,7 @@ class SelfServiceController extends Controller
             return SelfServiceSession::create([
                 'device_id' => $device->id,
                 'email' => $email,
+                'entra_oid' => $oid,
                 'key_hash' => SelfServiceSession::hashKey($key),
                 'ip' => Str::limit((string) $request->ip(), 64, ''),
                 'country' => $this->country($request),
@@ -180,7 +183,7 @@ class SelfServiceController extends Controller
     public function end(Request $request): JsonResponse
     {
         $session = $this->session($request);
-        if ($session && $session->email === $this->email($request)) {
+        if ($session && hash_equals((string) $session->entra_oid, $this->oid($request))) {
             SelfService::end($session, 'closed', $request);
         }
 
@@ -228,14 +231,14 @@ class SelfServiceController extends Controller
     /** Why this session must end now, or null. */
     private function check(Request $request, SelfServiceSession $session): ?string
     {
-        if (! hash_equals($session->email, $this->email($request))) {
+        if (! hash_equals((string) $session->entra_oid, $this->oid($request))) {
             return 'identity_changed';
         }
         if ($session->isExpired()) {
             return 'max_duration';
         }
 
-        return SelfService::refusal(Device::query()->withTrashed()->find($session->device_id), $session->email);
+        return SelfService::refusal(Device::query()->withTrashed()->find($session->device_id), (string) $session->entra_oid);
     }
 
     private function email(Request $request): string
@@ -247,10 +250,19 @@ class SelfServiceController extends Controller
         return $email;
     }
 
-    /** @return Collection<int, Device> */
-    private function devices(string $email): Collection
+    /** The person's Entra object ID: owners are matched by this alone. */
+    private function oid(Request $request): string
     {
-        return Device::query()->selfServiceFor($email)
+        $oid = $request->attributes->get(SelfServiceIdentity::OID);
+        abort_unless(is_string($oid) && $oid !== '', 403);
+
+        return $oid;
+    }
+
+    /** @return Collection<int, Device> */
+    private function devices(string $oid): Collection
+    {
+        return Device::query()->selfServiceFor($oid)
             ->orderByRaw('COALESCE(alias, hostname, rustdesk_id)')
             ->get();
     }

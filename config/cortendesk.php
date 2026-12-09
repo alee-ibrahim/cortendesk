@@ -99,6 +99,13 @@ return [
         // Domain for the "<Windows user>@domain" owner suggestion; empty = the
         // domain most owners already have.
         'owner_domain' => trim((string) env('CORTENDESK_SELF_SERVICE_OWNER_DOMAIN', '')),
+        // Microsoft Graph (app-only, User.Read.All) for matching owners by Entra
+        // object ID. Empty = the console's own Entra SSO app (OIDC settings).
+        'graph' => [
+            'tenant' => trim((string) env('CORTENDESK_GRAPH_TENANT', '')),
+            'client_id' => trim((string) env('CORTENDESK_GRAPH_CLIENT_ID', '')),
+            'client_secret' => (string) env('CORTENDESK_GRAPH_CLIENT_SECRET', ''),
+        ],
     ],
 
     /*

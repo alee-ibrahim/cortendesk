@@ -14,7 +14,14 @@ Off by default.
    The `Cf-Access-Authenticated-User-Email` header and the `CF_Authorization` cookie are never used.
    Anything that does not verify, or a missing setting, is refused (403). No console account,
    session or cookie is created.
-3. `GET /my` lists the devices that have that email among their **owners** (a device may have
+2a. The person's **Entra object ID** is what owners are matched on, never the email text (the same
+   person may sign in to Access with their mail, `first.last@...`, and be known to IT by their UPN,
+   `first@...`). It comes from an `oid` claim in the token's `custom` claims when the Access
+   identity provider passes one through, else from Microsoft Graph: the email is looked up as UPN,
+   mail or any SMTP alias (cached 10 minutes; not found 1 minute). Graph down or refusing:
+   `graph_unavailable` (503, fails closed). Nobody by that email: `not_in_directory`; a disabled
+   account: `account_disabled` (403). All audited.
+3. `GET /my` lists the devices that have that object ID among their **owners** (a device may have
    several, a person several devices) **and** whose **remote access** is on. One device connects at once; several show a list with online/offline; none shows
    "No PC assigned, contact IT".
 4. `POST /my/start` opens a session (like a share link's viewer, never shown or reusable): one per
@@ -56,7 +63,16 @@ proxy.
 | `CORTENDESK_SELF_SERVICE_ACCESS_AUD` | The Access application's AUD tag |
 | `CORTENDESK_PUBLIC_URL` | The public address, e.g. `https://rd.example.org`. `APP_URL` stays the console's. |
 | `CORTENDESK_SELF_SERVICE_MAX_MINUTES` | Longest session (default 480) |
-| `CORTENDESK_SELF_SERVICE_OWNER_DOMAIN` | Domain for the `<Windows user>@domain` owner suggestion (optional) |
+| `CORTENDESK_SELF_SERVICE_OWNER_DOMAIN` | Domain for the `<Windows user>@domain` owner suggestion fallback (optional) |
+| `CORTENDESK_GRAPH_TENANT`, `CORTENDESK_GRAPH_CLIENT_ID`, `CORTENDESK_GRAPH_CLIENT_SECRET` | Microsoft Graph app (optional). Empty: the console's own Entra SSO app (OIDC settings: tenant from the `login.microsoftonline.com` discovery URL, client ID, stored secret). |
+
+### Microsoft Graph
+
+The app needs the **application** permission `User.Read.All` with admin consent (client
+credentials; the token is cached). Calls: `GET /users/{oid|upn}`, `GET /users?$filter=mail eq …`,
+`proxyAddresses/any(…)`, `onPremisesSamAccountName eq …` and `$search` (advanced queries,
+`ConsistencyLevel: eventual`). The pod needs HTTPS out to `login.microsoftonline.com` and
+`graph.microsoft.com`.
 
 The origin must not be reachable except through Cloudflare: the token proves who the person is,
 the network path keeps everything else (`/login`, `/api`, …) away from the internet.
@@ -64,12 +80,19 @@ the network path keeps everything else (`/login`, `/api`, …) away from the int
 ## Console
 
 - Devices list → the **Remote access** icon on a row (device write access; green when on), or the
-  device page card **Remote access (My PC)**: on/off and the owners (add by email, remove with ×).
-  When the device's signed-in Windows user is known, one click adds `<user>@<domain>`
-  (`CORTENDESK_SELF_SERVICE_OWNER_DOMAIN`, else the domain most owners already have). Nothing is
-  saved until Save. Remote access needs at least one owner. Warns when there is no escrowed password.
+  device page card **Remote access (My PC)**: on/off and the owners. Owners are Entra users: type
+  three or more letters of a name, UPN or mail and pick from the matches (enabled members only,
+  top 8), or type a full UPN/mail and press Add. The object ID is stored, with UPN, mail and name as
+  labels. Disabled accounts, guests and unknown names are refused. When the device's signed-in
+  Windows user is known, a chip offers its Entra user (`onPremisesSamAccountName`, else
+  `<user>@<domain>` with `CORTENDESK_SELF_SERVICE_OWNER_DOMAIN` or the domain most owners have).
+  Nothing is saved until Save. Remote access needs at least one owner. Warns when there is no
+  escrowed password.
+- Owners stored before object IDs (by email) are resolved by the migration through Graph; any it
+  could not resolve show as "unresolved", grant nothing, and are retried by
+  `cortendesk:remote-owners:resolve` (hourly, also by hand).
 - Every change is in the console log: `device.remote-owner.add`, `device.remote-owner.remove`,
-  `device.remote-access` (on/off). Turning access off ends the device's open session; removing an
+  `device.remote-access` (on/off). Owner lines name the email and `(oid …)`. Turning access off ends the device's open session; removing an
   owner ends theirs.
 
 ## What the self-service client allows
@@ -89,7 +112,8 @@ Console log rows and, with `CORTENDESK_AUDIT_LOG=true`, one JSON line each on th
 - `self_service.connect`, `self_service.end` (`reason`: closed, replaced, no_ping, max_duration,
   remote_disabled, not_owner, identity_changed, console_change, …), `self_service.password`
 - `self_service.denied` with `reason` (missing_token, bad_signature, unknown_key, wrong_audience,
-  wrong_issuer, expired, no_email, bad_origin, not_owner, remote_disabled, no_devices, …)
+  wrong_issuer, expired, no_email, bad_origin, graph_unavailable, not_in_directory,
+  account_disabled, not_owner, remote_disabled, no_devices, …)
 
-Fields: `email`, `device`, `device_name`, `session`, `reason`, `ip`, `cf_ip` (Cf-Connecting-IP),
+Fields: `email`, `oid` (Entra object ID, once known), `device`, `device_name`, `session`, `reason`, `ip`, `cf_ip` (Cf-Connecting-IP),
 `country` (Cf-IPCountry), `path`.

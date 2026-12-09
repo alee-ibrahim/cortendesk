@@ -23,7 +23,7 @@ class SelfServiceSession extends Model
     public $timestamps = false;
 
     protected $fillable = [
-        'device_id', 'email', 'key_hash', 'ip', 'country', 'user_agent',
+        'device_id', 'email', 'entra_oid', 'key_hash', 'ip', 'country', 'user_agent',
         'started_at', 'last_seen_at', 'expires_at', 'ended_at', 'end_reason',
     ];
 

@@ -146,8 +146,7 @@ class Device extends Model
 
     /**
      * Normalised form of a self-service owner email: trimmed and lowercased,
-     * null when blank. Owners are matched exactly against the verified
-     * Cloudflare Access email, which is lowercased the same way.
+     * null when blank. A label only: owners are matched by Entra object ID.
      */
     public static function normalizeRemoteEmail(?string $email): ?string
     {
@@ -168,11 +167,12 @@ class Device extends Model
         return $this->remoteOwners->pluck('email')->all();
     }
 
-    public function isRemoteOwner(?string $email): bool
+    /** Whether this Entra object ID is among the owners. */
+    public function isRemoteOwner(?string $oid): bool
     {
-        $email = self::normalizeRemoteEmail($email);
+        $oid = mb_strtolower(trim((string) $oid));
 
-        return $email !== null && $this->remoteOwners()->where('email', $email)->exists();
+        return $oid !== '' && $this->remoteOwners()->where('entra_oid', $oid)->exists();
     }
 
     /** Self-service is on for this device: the flag and at least one owner. */
@@ -183,13 +183,15 @@ class Device extends Model
 
     /**
      * Devices a self-service user may reach from /my: approved, not in the
-     * recycle bin, remote enabled, and this email among the owners.
+     * recycle bin, remote enabled, and this Entra object ID among the owners.
      */
-    public function scopeSelfServiceFor(Builder $query, string $email): Builder
+    public function scopeSelfServiceFor(Builder $query, string $oid): Builder
     {
+        $oid = mb_strtolower(trim($oid));
+
         return $query->approved()
             ->where('remote_enabled', true)
-            ->whereHas('remoteOwners', fn ($q) => $q->where('email', self::normalizeRemoteEmail($email)));
+            ->whereHas('remoteOwners', fn ($q) => $q->where('entra_oid', $oid === '' ? '-' : $oid));
     }
 
     /** Approved (visible) devices only. */

@@ -77,6 +77,20 @@ class CloudflareAccess
      */
     public function verify(?string $token): string
     {
+        return $this->identity($token)['email'];
+    }
+
+    /**
+     * The verified email and, when the identity provider passes it through
+     * (an `oid` claim in the token's `custom` claims, configured on the Access
+     * identity provider), the Entra object ID; else oid is null.
+     *
+     * @return array{email: string, oid: ?string}
+     *
+     * @throws CloudflareAccessDenied with a short reason code
+     */
+    public function identity(?string $token): array
+    {
         if (! self::configured()) {
             throw new CloudflareAccessDenied('not_configured');
         }
@@ -151,7 +165,12 @@ class CloudflareAccess
             throw new CloudflareAccessDenied('no_email');
         }
 
-        return mb_strtolower($email);
+        $custom = $claims['custom'] ?? null;
+        $custom = is_object($custom) ? (array) $custom : (is_array($custom) ? $custom : []);
+        $oid = $custom['oid'] ?? null;
+        $oid = is_string($oid) && EntraDirectory::isOid($oid) ? strtolower($oid) : null;
+
+        return ['email' => mb_strtolower($email), 'oid' => $oid];
     }
 
     /**

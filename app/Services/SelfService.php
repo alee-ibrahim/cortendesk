@@ -59,30 +59,32 @@ class SelfService
     }
 
     /**
-     * Why $email may not reach $device right now, or null when it may.
-     * The same checks as Device::scopeSelfServiceFor, spelled out for the log.
+     * Why the person with Entra object ID $oid may not reach $device right
+     * now, or null when they may. The same checks as
+     * Device::scopeSelfServiceFor, spelled out for the log.
      */
-    public static function refusal(?Device $device, string $email): ?string
+    public static function refusal(?Device $device, string $oid): ?string
     {
         return match (true) {
             $device === null || $device->trashed() => 'unknown_device',
             $device->status !== Device::STATUS_ACTIVE => 'device_not_approved',
-            ! $device->isRemoteOwner($email) => 'not_owner',
+            ! $device->isRemoteOwner($oid) => 'not_owner',
             ! $device->remote_enabled => 'remote_disabled',
             default => null,
         };
     }
 
     /**
-     * Who else is connected to this device from /my right now, or null. One
+     * Who else (their email) is connected to this device from /my right now,
+     * or null. One
      * self-service session per device: a second owner waits until the first
      * disconnects (or their page stops pinging and the sweep ends it).
      */
-    public static function inUseBy(Device $device, string $email): ?string
+    public static function inUseBy(Device $device, string $oid): ?string
     {
         return SelfServiceSession::query()->live()
             ->where('device_id', $device->id)
-            ->where('email', '!=', $email)
+            ->where(fn ($q) => $q->whereNull('entra_oid')->orWhere('entra_oid', '!=', $oid))
             ->orderByDesc('id')
             ->value('email');
     }
