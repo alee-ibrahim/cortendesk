@@ -99,6 +99,7 @@ trait EditsRemoteAccess
     {
         $this->authorizeConsole('device', 'rw');
         $this->remoteResult = '';
+        $this->resetValidation('remoteNewOwner');
 
         try {
             $user = $oid !== null ? $this->pickedUser($oid) : $this->typedUser(trim($this->remoteNewOwner));
