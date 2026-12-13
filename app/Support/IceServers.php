@@ -39,13 +39,44 @@ final class IceServers
      *
      * @return array{iceServers:string, hairpinCidrs?:array<int,string>}|null
      */
-    public static function forWebClient(): ?array
+    public static function forWebClient(bool $mintTurn = false): ?array
     {
         if (Setting::get(self::SETTING_WEB_CLIENT, '1') !== '1') {
             return null;
         }
+        $servers = self::normalize((string) Setting::get(self::SETTING_WEB_CLIENT_SERVERS, '')) ?? '';
+        if ($mintTurn) {
+            $servers = self::withMintedTurn($servers, (int) config('cortendesk.cf_turn.web_client_ttl', 43200));
+        }
 
-        return self::withHairpin(['iceServers' => self::normalize((string) Setting::get(self::SETTING_WEB_CLIENT_SERVERS, '')) ?? '']);
+        return self::withHairpin(['iceServers' => $servers]);
+    }
+
+    /**
+     * What a self-service (/my) page gets: the share viewer's STUN-only list
+     * plus a freshly minted TURN credential that expires with the session.
+     *
+     * @return array{iceServers:string, hairpinCidrs?:array<int,string>}|null
+     */
+    public static function forSelfService(int $ttlSeconds): ?array
+    {
+        $config = self::forShareViewer();
+        if ($config === null) {
+            return null;
+        }
+        $config['iceServers'] = self::withMintedTurn($config['iceServers'], $ttlSeconds);
+
+        return $config;
+    }
+
+    /**
+     * The list with one fresh Cloudflare TURN credential appended. A list
+     * without STUN still gets the browser's default STUN servers
+     * (webclient iceServersFor), so a TURN-only list keeps them.
+     */
+    private static function withMintedTurn(string $servers, int $ttlSeconds): string
+    {
+        return implode(',', array_merge(self::entries($servers), CloudflareTurn::entries($ttlSeconds)));
     }
 
     /**

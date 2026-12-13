@@ -154,7 +154,8 @@ class SelfServiceController extends Controller
                 // Shown on the device and in its connection log.
                 'myName' => Str::limit($email, 60, ''),
                 'signalToken' => ServerLink::selfServiceTicket($session, $myId),
-                'webrtc' => IceServers::forShareViewer(),
+                // STUN only, plus a TURN credential that ends with this session.
+                'webrtc' => IceServers::forSelfService(max(0, $session->expires_at->getTimestamp() - time())),
             ],
         ]);
     }

@@ -80,6 +80,16 @@ return [
     // device still learns the browser's address from its connectivity checks.
     'webrtc_hairpin_cidrs' => (string) env('CORTENDESK_WEBRTC_HAIRPIN_CIDRS', ''),
 
+    // Cloudflare Realtime TURN (app/Support/CloudflareTurn.php): with a key id
+    // and its API token set, every web client and /my page gets its own
+    // short-lived TURN credential. Share links never do.
+    'cf_turn' => [
+        'key_id' => (string) env('CORTENDESK_CF_TURN_KEY_ID', ''),
+        'key_token' => (string) env('CORTENDESK_CF_TURN_KEY_TOKEN', ''),
+        // Console web client credential lifetime, in seconds (/my uses the session's own end).
+        'web_client_ttl' => (int) env('CORTENDESK_CF_TURN_TTL', 43200),
+    ],
+
     // Share links (docs/share-links.md).
     'share_links' => (bool) env('CORTENDESK_SHARE_LINKS', true),
 
