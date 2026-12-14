@@ -363,7 +363,8 @@ describe('WebRTC preferred over the relay (TURN on the page)', () => {
     expect(h.calls.filter((c) => c.startsWith('select:'))).toEqual(['select:webrtc']);
   });
 
-  it('the relay waits PREFER_WEBRTC_WAIT_MS, not the short race window', async () => {
+  it('the relay waits PREFER_WEBRTC_WAIT_MS (4 s), not the short race window', async () => {
+    expect(PREFER_WEBRTC_WAIT_MS).toBe(4000);
     const h = harness(prefer);
     startRacing(h);
     await h.session.onRelayBytes(signedId(h.ed, h.box));

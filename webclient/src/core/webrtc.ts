@@ -27,7 +27,7 @@ export const RELAY_FALLBACK_DELAY_MS = 2500;
  * relay that paired first waits for WebRTC, direct or through TURN, before
  * it is used. WebRTC failing ends the wait at once.
  */
-export const PREFER_WEBRTC_WAIT_MS = 6000;
+export const PREFER_WEBRTC_WAIT_MS = 4000;
 /**
  * With preferWebRtc, a WebRTC connection that opened through TURN waits this
  * long for the browser to move to a direct pair before it is used.
