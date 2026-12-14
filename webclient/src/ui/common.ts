@@ -241,8 +241,24 @@ export function buildSessionConfig(
     ...(addressBook ? { addressBook } : {}),
     ...(connType ? { connType } : {}),
     ...(blockTerminal ? { blockTerminal } : {}),
-    ...(g.webrtc && webRtcAvailable() ? { webrtc: { iceServers: iceServersFor(g.webrtc.iceServers), ...relayHold(), ...hairpin(g.webrtc) } } : {}),
+    ...(g.webrtc && webRtcAvailable() ? { webrtc: webRtcConfig(g.webrtc) } : {}),
   };
+}
+
+function webRtcConfig(w: { iceServers: string; hairpinCidrs?: string[] }) {
+  const iceServers = iceServersFor(w.iceServers);
+  const search = typeof location === 'undefined' ? '' : location.search;
+  return { iceServers, ...relayHold(), ...hairpin(w), ...(preferWebRtcFor(iceServers, search) ? { preferWebRtc: true } : {}) };
+}
+
+/**
+ * With a TURN server on the page WebRTC can nearly always connect, so it is
+ * preferred over the relay (the relay stays warm as the fallback). Without
+ * one, the relay races WebRTC as before. Diagnostics: ?rtcprefer=off.
+ */
+export function preferWebRtcFor(servers: readonly { urls: string }[], search: string): boolean {
+  if (new URLSearchParams(search).get('rtcprefer') === 'off') return false;
+  return servers.some((s) => /^turns?:/i.test(s.urls));
 }
 
 /** Diagnostics: ?rtcwait=<ms> holds a paired relay longer, so a slow WebRTC can still win. */

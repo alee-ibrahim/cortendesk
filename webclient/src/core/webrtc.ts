@@ -22,6 +22,17 @@ export const MAX_PENDING_REMOTE_CANDIDATES = 64;
 export const CANDIDATE_RESEND_MS = 400;
 /** How long a relay that paired first waits for WebRTC before it is used. */
 export const RELAY_FALLBACK_DELAY_MS = 2500;
+/**
+ * With TURN servers on the page (config.webrtc.preferWebRtc): how long a
+ * relay that paired first waits for WebRTC, direct or through TURN, before
+ * it is used. WebRTC failing ends the wait at once.
+ */
+export const PREFER_WEBRTC_WAIT_MS = 6000;
+/**
+ * With preferWebRtc, a WebRTC connection that opened through TURN waits this
+ * long for the browser to move to a direct pair before it is used.
+ */
+export const TURN_SETTLE_MS = 500;
 /** Largest message we accept from the peer (the protocol's own limit). */
 export const MAX_RECV_MESSAGE = 0x3fffffff;
 

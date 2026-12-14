@@ -36,7 +36,9 @@ import { buildRequestRelay } from './relay';
 import {
   CANDIDATE_RESEND_MS,
   MAX_PENDING_REMOTE_CANDIDATES,
+  PREFER_WEBRTC_WAIT_MS,
   RELAY_FALLBACK_DELAY_MS,
+  TURN_SETTLE_MS,
   applicationMid,
   buildIceCandidate,
   candidateAddress,
@@ -222,6 +224,8 @@ export class Session {
   private heldSeq = 0;
   private heldRtcFrame: Uint8Array | undefined;
   private raceTimer: ReturnType<typeof setTimeout> | undefined;
+  /** preferWebRtc: TURN opened, waiting TURN_SETTLE_MS for a direct pair. */
+  private turnSettleTimer: ReturnType<typeof setTimeout> | undefined;
   private relayGone = false;
 
   constructor(config: SessionConfig, sinks: SessionSinks) {
@@ -456,14 +460,41 @@ export class Session {
 
   /** The data channel opened; viaTurn when the selected pair is relayed. */
   onWebRtcOpen(viaTurn: boolean): void {
+    // Already on WebRTC through TURN and the browser moved to a direct pair:
+    // the data channel carries on, only the label changes.
+    if (!viaTurn && this.transport === 'webrtc' && this.webRtcKind === 'webrtc-turn') {
+      this.webRtcKind = 'webrtc';
+      // Before the handshake, onFirstWebRtcFrame reports the new kind.
+      if (this.cipher) this.sinks.emit({ t: 'transport', kind: 'webrtc' });
+      return;
+    }
     const rtc = this.rtc;
     if (!rtc || rtc.done || this.state === 'error' || this.state === 'closed') return;
     if (!viaTurn) {
       this.commitWebRtc('webrtc');
       return;
     }
+    if (this.heldTurnAt) return;
     this.heldTurnAt = ++this.heldSeq;
+    if (this.preferWebRtc()) {
+      // TURN beats the relay; it only waits briefly for a direct pair.
+      this.turnSettleTimer = setTimeout(() => {
+        this.turnSettleTimer = undefined;
+        if (this.transport !== undefined || this.state === 'error' || this.state === 'closed') return;
+        if (this.heldTurnAt) this.commitWebRtc('webrtc-turn');
+      }, TURN_SETTLE_MS);
+      return;
+    }
     this.armRaceTimer();
+  }
+
+  /**
+   * TURN servers on the page: WebRTC (direct or through TURN) is preferred
+   * over the relay, which then only carries the session when WebRTC fails or
+   * misses the wait. Without TURN the relay races WebRTC as before.
+   */
+  private preferWebRtc(): boolean {
+    return this.config.webrtc?.preferWebRtc === true;
   }
 
   /** The peer connection failed or closed. */
@@ -582,10 +613,14 @@ export class Session {
     this.raceTimer = setTimeout(() => {
       this.raceTimer = undefined;
       if (this.transport !== undefined || this.state === 'error' || this.state === 'closed') return;
+      if (this.preferWebRtc() && this.heldTurnAt) {
+        this.commitWebRtc('webrtc-turn');
+        return;
+      }
       // The first result to arrive wins once the window is up.
       if (this.heldRelayFrame && (!this.heldTurnAt || this.heldRelayAt <= this.heldTurnAt)) this.commitRelay();
       else if (this.heldTurnAt) this.commitWebRtc('webrtc-turn');
-    }, this.config.webrtc?.relayHoldMs ?? RELAY_FALLBACK_DELAY_MS);
+    }, this.config.webrtc?.relayHoldMs ?? (this.preferWebRtc() ? PREFER_WEBRTC_WAIT_MS : RELAY_FALLBACK_DELAY_MS));
   }
 
   /** Stop exchanging candidates; the outcome is settled. */
@@ -597,6 +632,10 @@ export class Session {
     if (this.raceTimer !== undefined) {
       clearTimeout(this.raceTimer);
       this.raceTimer = undefined;
+    }
+    if (this.turnSettleTimer !== undefined) {
+      clearTimeout(this.turnSettleTimer);
+      this.turnSettleTimer = undefined;
     }
   }
 
