@@ -37,15 +37,88 @@ final class IceServers
      * What the web client page gets: null when WebRTC is off for it, else the
      * ICE servers it should use ("" for the browser's built-in defaults).
      *
-     * @return array{iceServers:string}|null
+     * @return array{iceServers:string, hairpinCidrs?:array<int,string>}|null
      */
-    public static function forWebClient(): ?array
+    public static function forWebClient(bool $mintTurn = false): ?array
     {
         if (Setting::get(self::SETTING_WEB_CLIENT, '1') !== '1') {
             return null;
         }
+        $servers = self::normalize((string) Setting::get(self::SETTING_WEB_CLIENT_SERVERS, '')) ?? '';
+        if ($mintTurn) {
+            $servers = self::withMintedTurn($servers, (int) config('cortendesk.cf_turn.web_client_ttl', 43200));
+        }
 
-        return ['iceServers' => self::normalize((string) Setting::get(self::SETTING_WEB_CLIENT_SERVERS, '')) ?? ''];
+        return self::withHairpin(['iceServers' => $servers]);
+    }
+
+    /**
+     * What a self-service (/my) page gets: the share viewer's STUN-only list
+     * plus a freshly minted TURN credential that expires with the session.
+     *
+     * @return array{iceServers:string, hairpinCidrs?:array<int,string>}|null
+     */
+    public static function forSelfService(int $ttlSeconds): ?array
+    {
+        $config = self::forShareViewer();
+        if ($config === null) {
+            return null;
+        }
+        $config['iceServers'] = self::withMintedTurn($config['iceServers'], $ttlSeconds);
+
+        return $config;
+    }
+
+    /**
+     * The list with one fresh Cloudflare TURN credential appended. A list
+     * without STUN still gets the browser's default STUN servers
+     * (webclient iceServersFor), so a TURN-only list keeps them.
+     */
+    private static function withMintedTurn(string $servers, int $ttlSeconds): string
+    {
+        return implode(',', array_merge(self::entries($servers), CloudflareTurn::entries($ttlSeconds)));
+    }
+
+    /**
+     * The networks in CORTENDESK_WEBRTC_HAIRPIN_CIDRS that parse, as
+     * "address/prefix" (a bare address gets the full-length prefix).
+     *
+     * @return array<int,string>
+     */
+    public static function hairpinCidrs(): array
+    {
+        $out = [];
+        foreach (self::entries((string) config('cortendesk.webrtc_hairpin_cidrs', '')) as $entry) {
+            [$ip, $prefix] = explode('/', $entry, 2) + [1 => null];
+            $v4 = filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false;
+            if (! $v4 && filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) === false) {
+                continue;
+            }
+            $max = $v4 ? 32 : 128;
+            if ($prefix === null) {
+                $prefix = (string) $max;
+            }
+            if (! ctype_digit($prefix) || (int) $prefix > $max) {
+                continue;
+            }
+            $out[] = strtolower($ip).'/'.(int) $prefix;
+        }
+
+        return array_values(array_unique($out));
+    }
+
+    /**
+     * @param  array{iceServers:string}  $config
+     * @return array{iceServers:string, hairpinCidrs?:array<int,string>}
+     */
+    private static function withHairpin(array $config): array
+    {
+        $cidrs = self::hairpinCidrs();
+        if ($cidrs !== []) {
+            $config['hairpinCidrs'] = $cidrs;
+        }
+
+        return $config;
     }
 
     /**
@@ -54,7 +127,7 @@ final class IceServers
      * handing them out would open the TURN server to anyone who ever held a
      * link. Without TURN the session still runs over the console's relay.
      *
-     * @return array{iceServers:string}|null
+     * @return array{iceServers:string, hairpinCidrs?:array<int,string>}|null
      */
     public static function forShareViewer(): ?array
     {
@@ -64,7 +137,7 @@ final class IceServers
         }
         $stun = array_filter(self::entries($config['iceServers']), fn ($e) => preg_match('~^stuns?:~i', $e));
 
-        return ['iceServers' => implode(',', $stun)];
+        return self::withHairpin(['iceServers' => implode(',', $stun)]);
     }
 
     /**

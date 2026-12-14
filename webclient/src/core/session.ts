@@ -36,14 +36,20 @@ import { buildRequestRelay } from './relay';
 import {
   CANDIDATE_RESEND_MS,
   MAX_PENDING_REMOTE_CANDIDATES,
+  PREFER_WEBRTC_WAIT_MS,
   RELAY_FALLBACK_DELAY_MS,
+  TURN_SETTLE_MS,
   applicationMid,
   buildIceCandidate,
+  candidateAddress,
   decodeEndpoint,
+  parseCidrs,
   parseRemoteCandidate,
+  routeLocalCandidate,
   sdpFingerprint,
   shouldSendCandidate,
   type CandidateInit,
+  type Cidr,
 } from './webrtc';
 import {
   buildBlockInputOption,
@@ -108,6 +114,12 @@ type RtcRace = {
   done: boolean;
   localQueue: string[];
   remoteQueue: string[];
+  /** The device's public (server-reflexive) addresses reported so far. */
+  deviceAddrs: Set<string>;
+  /** Local candidates waiting to learn where the device is (routeLocalCandidate). */
+  held: string[];
+  /** Networks behind a NAT that does not hairpin (config.webrtc.hairpinCidrs). */
+  hairpin: Cidr[];
   timers: Array<ReturnType<typeof setTimeout>>;
 };
 
@@ -212,9 +224,13 @@ export class Session {
   private heldSeq = 0;
   private heldRtcFrame: Uint8Array | undefined;
   private raceTimer: ReturnType<typeof setTimeout> | undefined;
+  /** preferWebRtc: TURN opened, waiting TURN_SETTLE_MS for a direct pair. */
+  private turnSettleTimer: ReturnType<typeof setTimeout> | undefined;
   private relayGone = false;
 
   constructor(config: SessionConfig, sinks: SessionSinks) {
+    // The self-service page never opens a terminal (blockTerminal).
+    if (config.blockTerminal && config.connType === 'terminal') throw new Error('Remote terminal is not available');
     this.config = config;
     this.sinks = sinks;
     this.serverEdPk = decodeB64(config.serverKeyB64);
@@ -248,6 +264,9 @@ export class Session {
         done: false,
         localQueue: [],
         remoteQueue: [],
+        deviceAddrs: new Set(),
+        held: [],
+        hairpin: parseCidrs(this.config.webrtc?.hairpinCidrs),
         timers: [],
       };
     }
@@ -441,14 +460,41 @@ export class Session {
 
   /** The data channel opened; viaTurn when the selected pair is relayed. */
   onWebRtcOpen(viaTurn: boolean): void {
+    // Already on WebRTC through TURN and the browser moved to a direct pair:
+    // the data channel carries on, only the label changes.
+    if (!viaTurn && this.transport === 'webrtc' && this.webRtcKind === 'webrtc-turn') {
+      this.webRtcKind = 'webrtc';
+      // Before the handshake, onFirstWebRtcFrame reports the new kind.
+      if (this.cipher) this.sinks.emit({ t: 'transport', kind: 'webrtc' });
+      return;
+    }
     const rtc = this.rtc;
     if (!rtc || rtc.done || this.state === 'error' || this.state === 'closed') return;
     if (!viaTurn) {
       this.commitWebRtc('webrtc');
       return;
     }
+    if (this.heldTurnAt) return;
     this.heldTurnAt = ++this.heldSeq;
+    if (this.preferWebRtc()) {
+      // TURN beats the relay; it only waits briefly for a direct pair.
+      this.turnSettleTimer = setTimeout(() => {
+        this.turnSettleTimer = undefined;
+        if (this.transport !== undefined || this.state === 'error' || this.state === 'closed') return;
+        if (this.heldTurnAt) this.commitWebRtc('webrtc-turn');
+      }, TURN_SETTLE_MS);
+      return;
+    }
     this.armRaceTimer();
+  }
+
+  /**
+   * TURN servers on the page: WebRTC (direct or through TURN) is preferred
+   * over the relay, which then only carries the session when WebRTC fails or
+   * misses the wait. Without TURN the relay races WebRTC as before.
+   */
+  private preferWebRtc(): boolean {
+    return this.config.webrtc?.preferWebRtc === true;
   }
 
   /** The peer connection failed or closed. */
@@ -503,6 +549,7 @@ export class Session {
   private onRemoteCandidate(sessionKey: string, json: string): void {
     const rtc = this.rtc;
     if (!rtc || rtc.done || sessionKey !== rtc.sessionKey || json === '') return;
+    this.noteDeviceAddress(json);
     if (rtc.answered) {
       this.deliverRemoteCandidate(json);
       return;
@@ -516,9 +563,37 @@ export class Session {
     if (c) this.sinks.webrtcRemoteCandidate?.(c);
   }
 
+  /** Records a device server-reflexive address, then settles held candidates. */
+  private noteDeviceAddress(json: string): void {
+    const rtc = this.rtc;
+    if (!rtc) return;
+    let c: CandidateInit;
+    try {
+      c = JSON.parse(json) as CandidateInit;
+    } catch {
+      return;
+    }
+    const a = typeof c?.candidate === 'string' ? candidateAddress(c.candidate) : null;
+    if (!a || a.type !== 'srflx' || rtc.deviceAddrs.has(a.address)) return;
+    rtc.deviceAddrs.add(a.address);
+    if (rtc.answered) for (const h of rtc.held.splice(0)) this.sendCandidate(h);
+  }
+
   private sendCandidate(json: string): void {
     const rtc = this.rtc;
     if (!rtc) return;
+    let candidate = '';
+    try {
+      candidate = (JSON.parse(json) as CandidateInit).candidate ?? '';
+    } catch {
+      return;
+    }
+    const route = routeLocalCandidate(candidate, rtc.deviceAddrs, rtc.hairpin);
+    if (route === 'drop') return;
+    if (route === 'hold') {
+      rtc.held.push(json);
+      return;
+    }
     const bytes = buildIceCandidate({ peerId: this.config.peerId, sessionKey: rtc.sessionKey, candidate: json });
     this.sinks.sendSignaling(bytes);
     rtc.timers.push(setTimeout(() => {
@@ -538,10 +613,14 @@ export class Session {
     this.raceTimer = setTimeout(() => {
       this.raceTimer = undefined;
       if (this.transport !== undefined || this.state === 'error' || this.state === 'closed') return;
+      if (this.preferWebRtc() && this.heldTurnAt) {
+        this.commitWebRtc('webrtc-turn');
+        return;
+      }
       // The first result to arrive wins once the window is up.
       if (this.heldRelayFrame && (!this.heldTurnAt || this.heldRelayAt <= this.heldTurnAt)) this.commitRelay();
       else if (this.heldTurnAt) this.commitWebRtc('webrtc-turn');
-    }, this.config.webrtc?.relayHoldMs ?? RELAY_FALLBACK_DELAY_MS);
+    }, this.config.webrtc?.relayHoldMs ?? (this.preferWebRtc() ? PREFER_WEBRTC_WAIT_MS : RELAY_FALLBACK_DELAY_MS));
   }
 
   /** Stop exchanging candidates; the outcome is settled. */
@@ -553,6 +632,10 @@ export class Session {
     if (this.raceTimer !== undefined) {
       clearTimeout(this.raceTimer);
       this.raceTimer = undefined;
+    }
+    if (this.turnSettleTimer !== undefined) {
+      clearTimeout(this.turnSettleTimer);
+      this.turnSettleTimer = undefined;
     }
   }
 
@@ -1265,6 +1348,7 @@ export class Session {
   }
 
   openTerminal(terminalId: number, rows: number, cols: number): void {
+    if (this.config.blockTerminal) return;
     this.sendMessage({
       $case: 'terminal_action',
       terminal_action: { union: { $case: 'open', open: { terminal_id: terminalId, rows, cols } } },
@@ -1272,6 +1356,7 @@ export class Session {
   }
 
   sendTerminalData(terminalId: number, data: Uint8Array): void {
+    if (this.config.blockTerminal) return;
     this.sendMessage({
       $case: 'terminal_action',
       terminal_action: {

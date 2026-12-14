@@ -19,7 +19,7 @@ export type RdGlobalConfig = {
   version?: string;
   workerUrl?: string;
   /** RustDesk 1.5 WebRTC: present when the console allows it; iceServers in the client option's format, "" for the defaults. */
-  webrtc?: { iceServers: string } | null;
+  webrtc?: { iceServers: string; hairpinCidrs?: string[] } | null;
   /** Share-link page (share.blade.php): the console's viewer slot for this page. */
   share?: ShareInfo;
   /**
@@ -27,8 +27,19 @@ export type RdGlobalConfig = {
    * the console has it off. `available`: the page's own device has an entry,
    * so the page may connect without asking.
    */
-  addressBook?: { url: string; csrfToken: string; available: boolean } | null;
+  addressBook?: { url: string; csrfToken: string; available: boolean; session?: string } | null;
+  /**
+   * Self-service page (/my): what this client may do. terminal:false hides
+   * the remote terminal and refuses to open one; lockAfterSessionEnd asks the
+   * device to lock when the session ends, and cannot be switched off.
+   */
+  policy?: { terminal?: boolean; lockAfterSessionEnd?: boolean } | null;
 };
+
+/** The self-service page forbids the remote terminal. */
+export function terminalBlocked(g: RdGlobalConfig | undefined): boolean {
+  return g?.policy?.terminal === false;
+}
 
 export type ShareInfo = {
   token: string;
@@ -40,6 +51,15 @@ export type ShareInfo = {
   pingUrl: string;
   endUrl: string;
   csrfToken: string;
+  /**
+   * Self-service page (/my) rather than a share link: the device signs in
+   * with its escrowed password (no accept window), and the page's own texts
+   * replace the share-link ones.
+   */
+  selfService?: boolean;
+  help?: string;
+  refusedMessage?: string;
+  endedMessage?: string;
 };
 
 export const QUALITY = { best: 4, balanced: 3, speed: 2 } as const; // ImageQuality enum values
@@ -204,8 +224,10 @@ export function buildSessionConfig(
   // that login goes straight to the empty password, as before.
   const knownEmpty = !!g.addressBook && !g.addressBook.available && normalizePeerId(g.peerId ?? '') === peerId;
   const addressBook = useAddressBook && !password && !savedHashHex && g.addressBook && !knownEmpty
-    ? { url: g.addressBook.url, csrfToken: g.addressBook.csrfToken }
+    ? { url: g.addressBook.url, csrfToken: g.addressBook.csrfToken, ...(g.addressBook.session ? { session: g.addressBook.session } : {}) }
     : undefined;
+  const blockTerminal = terminalBlocked(g);
+  if (blockTerminal && connType === 'terminal') throw new Error('Remote terminal is not available');
   return {
     peerId,
     serverKeyB64: g.serverKeyB64,
@@ -218,8 +240,25 @@ export function buildSessionConfig(
     savedHashHex,
     ...(addressBook ? { addressBook } : {}),
     ...(connType ? { connType } : {}),
-    ...(g.webrtc && webRtcAvailable() ? { webrtc: { iceServers: iceServersFor(g.webrtc.iceServers), ...relayHold() } } : {}),
+    ...(blockTerminal ? { blockTerminal } : {}),
+    ...(g.webrtc && webRtcAvailable() ? { webrtc: webRtcConfig(g.webrtc) } : {}),
   };
+}
+
+function webRtcConfig(w: { iceServers: string; hairpinCidrs?: string[] }) {
+  const iceServers = iceServersFor(w.iceServers);
+  const search = typeof location === 'undefined' ? '' : location.search;
+  return { iceServers, ...relayHold(), ...hairpin(w), ...(preferWebRtcFor(iceServers, search) ? { preferWebRtc: true } : {}) };
+}
+
+/**
+ * With a TURN server on the page WebRTC can nearly always connect, so it is
+ * preferred over the relay (the relay stays warm as the fallback). Without
+ * one, the relay races WebRTC as before. Diagnostics: ?rtcprefer=off.
+ */
+export function preferWebRtcFor(servers: readonly { urls: string }[], search: string): boolean {
+  if (new URLSearchParams(search).get('rtcprefer') === 'off') return false;
+  return servers.some((s) => /^turns?:/i.test(s.urls));
 }
 
 /** Diagnostics: ?rtcwait=<ms> holds a paired relay longer, so a slow WebRTC can still win. */
@@ -227,6 +266,18 @@ function relayHold(): { relayHoldMs?: number } {
   if (typeof location === 'undefined') return {};
   const ms = Number(new URLSearchParams(location.search).get('rtcwait'));
   return Number.isFinite(ms) && ms > 0 ? { relayHoldMs: Math.min(ms, 15000) } : {};
+}
+
+/**
+ * Public networks whose NAT does not hairpin (CORTENDESK_WEBRTC_HAIRPIN_CIDRS);
+ * diagnostics: ?rtchairpin=<cidr,...> overrides them, ?rtchairpin=off clears them.
+ */
+function hairpin(w: { hairpinCidrs?: string[] }): { hairpinCidrs?: string[] } {
+  const q = typeof location === 'undefined' ? null : new URLSearchParams(location.search).get('rtchairpin');
+  if (q === 'off') return {};
+  const list = q ? q.split(',') : (Array.isArray(w.hairpinCidrs) ? w.hairpinCidrs : []);
+  const clean = list.map((s) => String(s).trim()).filter((s) => s !== '');
+  return clean.length ? { hairpinCidrs: clean } : {};
 }
 
 export function webRtcAvailable(): boolean {

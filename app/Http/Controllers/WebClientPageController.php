@@ -52,7 +52,7 @@ class WebClientPageController extends Controller
             // only approved devices may connect (docs/server-link.md).
             'signalToken' => ServerLink::webTicket($user),
             // RustDesk 1.5 WebRTC: null when the console has it off.
-            'webrtc' => IceServers::forWebClient(),
+            'webrtc' => IceServers::forWebClient(mintTurn: true),
             'addressBook' => $addressBook,
         ]);
     }

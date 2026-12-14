@@ -7,7 +7,14 @@ import { Hash, IdPk, Message } from '../gen/message';
 import { RelayResponse, RendezvousMessage } from '../gen/rendezvous';
 import { sodiumReady } from './crypto';
 import { Session, type SessionSinks } from './session';
-import { CANDIDATE_RESEND_MS, RELAY_FALLBACK_DELAY_MS, encodeEndpoint, type CandidateInit } from './webrtc';
+import {
+  CANDIDATE_RESEND_MS,
+  PREFER_WEBRTC_WAIT_MS,
+  RELAY_FALLBACK_DELAY_MS,
+  TURN_SETTLE_MS,
+  encodeEndpoint,
+  type CandidateInit,
+} from './webrtc';
 
 const PEER_ID = '123456789';
 const OFFER_KEY = 'sha-256 0A:0B';
@@ -49,7 +56,7 @@ function signedId(ed: sodium.KeyPair, box: sodium.KeyPair, dtlsFingerprint = '')
   return Message.encode({ union: { $case: 'signed_id', signed_id: { id: sodium.crypto_sign(idpk, ed.privateKey) } } }).finish();
 }
 
-function harness() {
+function harness(webrtc?: { hairpinCidrs?: string[]; preferWebRtc?: boolean; relayHoldMs?: number }) {
   const events: SessionEvent[] = [];
   const signaling: Uint8Array[] = [];
   const sent: { via: string; bytes: Uint8Array }[] = [];
@@ -84,6 +91,7 @@ function harness() {
       password: 'pw',
       myId: 'web-1',
       myName: 'tester',
+      ...(webrtc ? { webrtc: { iceServers: [], ...webrtc } } : {}),
     },
     sinks,
   );
@@ -126,6 +134,40 @@ describe('WebRTC offer and candidates', () => {
     expect(h.iceCandidates()).toEqual([{ id: PEER_ID, socket_addr: new Uint8Array(), session_key: OFFER_KEY, candidate: LOCAL }]);
     vi.advanceTimersByTime(CANDIDATE_RESEND_MS);
     expect(h.iceCandidates().length).toBe(2);
+  });
+
+  it('does not send our public address to a device behind the same NAT', () => {
+    const h = harness();
+    h.session.start({ endpoint: 'webrtc://offer', sessionKey: OFFER_KEY });
+    h.session.onSignalingBytes(candidateFrame(OFFER_KEY, JSON.stringify({ candidate: 'candidate:9 1 udp 1 203.0.113.9 7000 typ srflx raddr 0.0.0.0 rport 7000' })));
+    h.session.onLocalCandidate(LOCAL);
+    h.session.onSignalingBytes(relayResponse(h.ed.publicKey, ANSWER));
+    vi.advanceTimersByTime(CANDIDATE_RESEND_MS);
+    expect(h.iceCandidates()).toEqual([]);
+  });
+
+  it('holds a candidate in a non-hairpinning network until the device reports its public address', () => {
+    const dev = (ip: string) => JSON.stringify({ candidate: `candidate:9 1 udp 1 ${ip} 7000 typ srflx raddr 0.0.0.0 rport 7000` });
+    // Same site: the device's public address is in the network too.
+    const same = harness({ hairpinCidrs: ['203.0.113.0/24'] });
+    startRacing(same);
+    same.session.onLocalCandidate(LOCAL);
+    expect(same.iceCandidates()).toEqual([]);
+    same.session.onSignalingBytes(candidateFrame(OFFER_KEY, dev('203.0.113.140')));
+    vi.advanceTimersByTime(CANDIDATE_RESEND_MS);
+    expect(same.iceCandidates()).toEqual([]);
+    expect(same.remote.length).toBe(1);
+    // Device elsewhere: the held candidate goes out then.
+    const away = harness({ hairpinCidrs: ['203.0.113.0/24'] });
+    startRacing(away);
+    away.session.onLocalCandidate(LOCAL);
+    away.session.onSignalingBytes(candidateFrame(OFFER_KEY, dev('198.51.100.4')));
+    expect(away.iceCandidates().map((c) => c.candidate)).toEqual([LOCAL]);
+    // Not in the network: sent at once, as before.
+    const other = harness({ hairpinCidrs: ['192.0.2.0/24'] });
+    startRacing(other);
+    other.session.onLocalCandidate(LOCAL);
+    expect(other.iceCandidates().map((c) => c.candidate)).toEqual([LOCAL]);
   });
 
   it('buffers device candidates for this session only, then repairs their mid', () => {
@@ -269,5 +311,93 @@ describe('WebRTC race and handshake', () => {
     expect(h.session.onRelayClosed()).toBe(false);
     h.session.onWebRtcClosed();
     expect(h.events.at(-1)).toMatchObject({ t: 'state', state: 'error' });
+  });
+});
+
+describe('WebRTC preferred over the relay (TURN on the page)', () => {
+  const prefer = { preferWebRtc: true };
+
+  it('TURN wins over a relay that paired first, without the full wait', async () => {
+    const h = harness(prefer);
+    startRacing(h);
+    await h.session.onRelayBytes(signedId(h.ed, h.box)); // relay paired first: held
+    h.session.onWebRtcOpen(true);
+    await h.session.onWebRtcMessage(signedId(h.ed, h.box, DEVICE_FP));
+    vi.advanceTimersByTime(TURN_SETTLE_MS);
+    expect(h.transports()).toEqual(['webrtc-turn']);
+    expect(h.calls).toContain('closeRelay');
+    expect(h.calls).not.toContain('webrtcClose');
+    expect(h.sent.at(-1)!.via).toBe('webrtc');
+  });
+
+  it('a direct pair inside the TURN settle time wins as direct', async () => {
+    const h = harness(prefer);
+    startRacing(h);
+    await h.session.onRelayBytes(signedId(h.ed, h.box));
+    h.session.onWebRtcOpen(true);
+    await h.session.onWebRtcMessage(signedId(h.ed, h.box, DEVICE_FP));
+    vi.advanceTimersByTime(TURN_SETTLE_MS - 100);
+    h.session.onWebRtcOpen(false);
+    vi.advanceTimersByTime(PREFER_WEBRTC_WAIT_MS);
+    expect(h.transports()).toEqual(['webrtc']);
+  });
+
+  it('a direct WebRTC still wins at once', async () => {
+    const h = harness(prefer);
+    startRacing(h);
+    await h.session.onRelayBytes(signedId(h.ed, h.box));
+    h.session.onWebRtcOpen(false);
+    await h.session.onWebRtcMessage(signedId(h.ed, h.box, DEVICE_FP));
+    expect(h.transports()).toEqual(['webrtc']);
+  });
+
+  it('TURN that later moves to a direct pair is relabelled, no reconnect', async () => {
+    const h = harness(prefer);
+    startRacing(h);
+    h.session.onWebRtcOpen(true);
+    await h.session.onWebRtcMessage(signedId(h.ed, h.box, DEVICE_FP));
+    vi.advanceTimersByTime(TURN_SETTLE_MS);
+    expect(h.transports()).toEqual(['webrtc-turn']);
+    h.session.onWebRtcOpen(false);
+    expect(h.transports()).toEqual(['webrtc-turn', 'webrtc']);
+    expect(h.calls.filter((c) => c.startsWith('select:'))).toEqual(['select:webrtc']);
+  });
+
+  it('the relay waits PREFER_WEBRTC_WAIT_MS (4 s), not the short race window', async () => {
+    expect(PREFER_WEBRTC_WAIT_MS).toBe(4000);
+    const h = harness(prefer);
+    startRacing(h);
+    await h.session.onRelayBytes(signedId(h.ed, h.box));
+    vi.advanceTimersByTime(RELAY_FALLBACK_DELAY_MS + 100);
+    expect(h.transports()).toEqual([]);
+    vi.advanceTimersByTime(PREFER_WEBRTC_WAIT_MS - RELAY_FALLBACK_DELAY_MS);
+    expect(h.calls).toContain('webrtcClose');
+    expect(h.transports()).toEqual(['relay']);
+  });
+
+  it('a WebRTC failure falls back to the warm relay at once', async () => {
+    const h = harness(prefer);
+    startRacing(h);
+    await h.session.onRelayBytes(signedId(h.ed, h.box));
+    h.session.onWebRtcClosed();
+    expect(h.transports()).toEqual(['relay']);
+  });
+
+  it('?rtcwait still sets the wait', async () => {
+    const h = harness({ ...prefer, relayHoldMs: 1000 });
+    startRacing(h);
+    await h.session.onRelayBytes(signedId(h.ed, h.box));
+    vi.advanceTimersByTime(1000);
+    expect(h.transports()).toEqual(['relay']);
+  });
+
+  it('without TURN the relay that paired first still beats a later TURN', async () => {
+    const h = harness();
+    startRacing(h);
+    await h.session.onRelayBytes(signedId(h.ed, h.box));
+    h.session.onWebRtcOpen(true);
+    await h.session.onWebRtcMessage(signedId(h.ed, h.box, DEVICE_FP));
+    vi.advanceTimersByTime(RELAY_FALLBACK_DELAY_MS);
+    expect(h.transports()).toEqual(['relay']);
   });
 });
